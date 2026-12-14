@@ -1,0 +1,66 @@
+[maya] sampling defaults from the config: temperature=1.0, top_p=1.0
+loading the model (the first start takes a minute or two) ...
+[maya] layer split across GPUs [0, 1] (auto)
+[maya] starting the engine: reading the model's weights ...
+ds4: ix_topk 512, sliding window 128
+ds4: tensor parallel 2: the experts' n_ff 2304 in 256-value blocks, 1280 to 1024 a member (the odd blocks going round the members layer by layer) (DS4_TP_GGUF_UNEVEN)
+ds4: prompt chunk 8192 (about 74% of the experts on the CPU lane)
+ds4: the one-GPU decode path (in-place pulls, windows streamed, landings): off (v1.1.27's path: not NVIDIA + one GPU)
+ds4: loop adapter /home/ubuntu/loopadapter/v41-000060.gguf (sushi-dsv41-loop-v1 ? step 60, digest 6394addcee19): core 24..35, coda 36..37, 2 passes (trained 3)
+ds4: DSpark blocks spread over the drafter's group (the experts do not all fit the GPUs): block 0 on CUDA0, 1 on CUDA1, 2 on CUDA1 (MAYA_DS4_DRAFT_SPREAD=0: all on the lead)
+ds4: DS4_AR2=1: the prompt chunks' all-reduces on CUDA0, CUDA1 pipelined (64 blocks, 128 KB pieces), the other member's rows read 16 bytes a lane; the sums bit for bit
+ds4: expert profile /home/ubuntu/loopadapter/profile-frozen.bin
+ds4: CUDA0 prompt ring: 96 slots of 4.1 MB, 24 a batch (389 MB) for its 14.2 GB/s link (DS4_RING_MB sets it)
+ds4: CUDA1 prompt ring: 64 slots of 4.1 MB, 16 a batch (259 MB) for its 7.0 GB/s link (DS4_RING_MB sets it)
+ds4: the experts VRAM leaves over (~89.2 GB) are read in place from the model's files (copied into RAM after the GPUs' share when the RAM holds them all; --mmap-experts on keeps them in place) (234.0 GB of RAM free to keep them: the most-routed 89.2 GB read ahead; prompts in chunks of 8192)
+ds4: tensor parallel group 0: the experts' room each GPU has left (GB): CUDA0 14.95, CUDA1 5.45 - the FFN's 9 units of 256 a layer split 6.47 / 2.52 (from the rooms) for about 87% more experts in VRAM; loading again with them (DS4_TP_SHARES=off: the split as before)
+ds4: ix_topk 512, sliding window 128
+ds4: tensor parallel 2: the experts' n_ff 2304 in 256-value blocks, 1280 to 1024 a member (the odd blocks going round the members layer by layer) (DS4_TP_GGUF_UNEVEN)
+ds4: prompt chunk 8192 (about 74% of the experts on the CPU lane)
+ds4: the one-GPU decode path (in-place pulls, windows streamed, landings): off (v1.1.27's path: not NVIDIA + one GPU)
+ds4: loop adapter /home/ubuntu/loopadapter/v41-000060.gguf (sushi-dsv41-loop-v1 ? step 60, digest 6394addcee19): core 24..35, coda 36..37, 2 passes (trained 3)
+ds4: DSpark blocks spread over the drafter's group (the experts do not all fit the GPUs): block 0 on CUDA0, 1 on CUDA1, 2 on CUDA1 (MAYA_DS4_DRAFT_SPREAD=0: all on the lead)
+ds4: DS4_AR2=1: the prompt chunks' all-reduces on CUDA0, CUDA1 pipelined (64 blocks, 128 KB pieces), the other member's rows read 16 bytes a lane; the sums bit for bit
+ds4: expert profile /home/ubuntu/loopadapter/profile-frozen.bin
+ds4: CUDA0 prompt ring: 68 slots of 5.7 MB, 17 a batch (386 MB) for its 14.2 GB/s link (DS4_RING_MB sets it)
+ds4: CUDA1 prompt ring: 108 slots of 2.4 MB, 27 a batch (263 MB) for its 7.0 GB/s link (DS4_RING_MB sets it)
+ds4: the experts VRAM leaves over (~89.3 GB) are read in place from the model's files (copied into RAM after the GPUs' share when the RAM holds them all; --mmap-experts on keeps them in place) (234.1 GB of RAM free to keep them: the most-routed 89.3 GB read ahead; prompts in chunks of 8192)
+ds4: CUDA1: 4 expert slots fewer, its own parts' bytes (7.97 GB) in its room (7.97 GB) (DS4_TP_GGUF_UNEVEN)
+[maya] still starting (20 s) - please wait ...
+[maya] still starting (40 s) - please wait ...
+ds4: --mmap-experts auto: the CPU lane's experts (90.4 GB) fit the RAM this process can get (226.9 GB): copied into RAM (--mmap-experts on keeps them in the files)
+ds4: copy arena: transparent huge pages not requested (MAYA_DS4_ARENA_THP=1 requests them)
+[maya] still starting (60 s) - please wait ...
+[maya] still starting (80 s) - please wait ...
+[maya] still starting (100 s) - please wait ...
+[maya] still starting (120 s) - please wait ...
+[maya] still starting (140 s) - please wait ...
+ds4: copied expert cache: DONTNEED hints accepted for 89.642 GB of whole source pages (eviction is advisory)
+ds4: the copied experts pinned (90.1 GB in 5.7 s): the prompt path DMAs them in place
+ds4: 12575 of the CPU lane's 12575 experts copied into RAM (89.8 GB, 1 NUMA part) in 102.0 s
+ds4: CUDA0: 576 MiB of VRAM free with everything loaded (the reserve 600 MiB)
+ds4: CUDA1: 388 MiB of VRAM free with everything loaded (the reserve 600 MiB)
+ds4: abliteration: /opt/Maya-data/models/refusal-directions/DeepSeek-V4.1-Flash-refusal-direction.gguf direction.1, scale 1, projected out of every layer's attention and MoE writes
+ds4: CUDA0 layers [0, 40] (tensor parallel 2, part 0) + head + blocks 0: weights 4.72 GB, experts 15.59 GB (2913 of 15488 in VRAM), caches 0.12 GB, 577 MiB free
+ds4: CUDA1 layers [0, 42] (tensor parallel 2, part 1) + blocks 1,2: weights 4.25 GB, experts 7.97 GB (3041 of 15616 in VRAM), caches 0.12 GB, 389 MiB free
+ds4: 12575 routed experts on the CPU lane (89.8 GB): 12575 copied into RAM (1 NUMA parts), the rest in place in the model's files; 30 threads
+maya ds4 serve: GEN <max_new> [keys] <ids>; GENI <max_new> [keys] <pictures> <ids>; STOP, QUIT
+[maya] images: the model's vision tower runs in the engine (GPU 0: none between pictures, ~318 MiB while one is read, lent by the prompt buffers), up to 1024 tokens a picture
+[maya] thinking level when a request names none: high
+[maya] thinking budget: 32768 tokens (then the answer)
+[maya] model management: on (/models/load, /models/unload, /models/sse)
+ready: http://127.0.0.1:8094/v1  (OpenAI: /v1/chat/completions, /v1/responses, Anthropic: /v1/messages, context 131072 tokens, images on)
+       open http://127.0.0.1:8094/ in a browser to chat; close this window to stop the model
+       from other devices: http://192.168.1.28:8094/   (API: http://192.168.1.28:8094/v1)
+       WARNING: no API key - anyone on your network can use this model. Add "api_key": "..." to the config (clients send it as their API key; the web page asks for it)
+ds4: run n=547 chunks=1 seq 1..1 snap=1 loop_passes=2\nds4: CUDA1 prompt attention on the tensor cores (sm_120)
+ds4: CUDA0 prompt attention on the tensor cores (sm_120)
+ds4: CUDA1 busy experts (64 rows or more) as FP16 GEMMs, 1024 rows a piece, FFN up to 2304 (77 MB)
+ds4: CUDA0 busy experts (64 rows or more) as FP16 GEMMs, 1024 rows a piece, FFN up to 2304 (77 MB)
+ds4: CUDA1's part of a run of chunks failed: down(c.lp_anchor + r * HD, h, n * HD * 4): invalid argument
+60:ds4: CUDA1's part of a run of chunks failed: down(c.lp_anchor + r * HD, h, n * HD * 4): invalid argument
+62:ds4: STALL 15.0s: main thread: a run of chunks: waiting for the devices; CUDA0: putting the chunk's layers on its streams (chunk 0, layer 24); CUDA1: its part of the run ended (chunk 0, layer 24); win_seq 1; D0 hf 0/0 ha; D1 hf 0/0 ha; S0 L2 rem 0 f 0/0 xa; S1 L8 rem 0 f 0/0 xa; S2 L14 rem 0 f 0/0 xa; S3 L20 rem 0 f 0/0 xa\n[maya] reading the prompt: 0 of 547 tokens, 20 s so far
+64:ds4: STALL 30.1s: main thread: a run of chunks: waiting for the devices; CUDA0: putting the chunk's layers on its streams (chunk 0, layer 24); CUDA1: its part of the run ended (chunk 0, layer 24); win_seq 1; D0 hf 0/0 ha; D1 hf 0/0 ha; S0 L2 rem 0 f 0/0 xa; S1 L8 rem 0 f 0/0 xa; S2 L14 rem 0 f 0/0 xa; S3 L20 rem 0 f 0/0 xa\n[maya] reading the prompt: 0 of 547 tokens, 40 s so far
+65:ds4: STALL 45.1s: main thread: a run of chunks: waiting for the devices; CUDA0: putting the chunk's layers on its streams (chunk 0, layer 24); CUDA1: its part of the run ended (chunk 0, layer 24); win_seq 1; D0 hf 0/0 ha; D1 hf 0/0 ha; S0 L2 rem 0 f 0/0 xa; S1 L8 rem 0 f 0/0 xa; S2 L14 rem 0 f 0/0 xa; S3 L20 rem 0 f 0/0 xa\n[maya] reading the prompt: 0 of 547 tokens, 50 s so far
+67:ds4: STALL 60.1s: main thread: a run of chunks: waiting for the devices; CUDA0: putting the chunk's layers on its streams (chunk 0, layer 24); CUDA1: its part of the run ended (chunk 0, layer 24); win_seq 1; D0 hf 0/0 ha; D1 hf 0/0 ha; S0 L2 rem 0 f 0/0 xa; S1 L8 rem 0 f 0/0 xa; S2 L14 rem 0 f 0/0 xa; S3 L20 rem 0 f 0/0 xa\n[maya] reading the prompt: 0 of 547 tokens, 70 s so far
+68:ds4: STALL 75.2s: main thread: a run of chunks: waiting for the devices; CUDA0: putting the chunk's layers on its streams (chunk 0, layer 24); CUDA1: its part of the run ended (chunk 0, layer 24); win_seq 1; D0 hf 0/0 ha; D1 hf 0/0 ha; S0 L2 rem 0 f 0/0 xa; S1 L8 rem 0 f 0/0 xa; S2 L14 rem 0 f 0/0 xa; S3 L20 rem 0 f 0/0 xa\n[maya] stopping (SIGTERM): the engine ends

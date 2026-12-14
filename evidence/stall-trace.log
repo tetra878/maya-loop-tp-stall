@@ -1,0 +1,25 @@
+[04:52:37] maya health 200
+[04:52:45] GPUs 2 / 2
+[04:55:22] serve ready=1 after 150s
+[04:55:22] N=620 (547 tokens) start
+[04:56:42] ask rc=124
+[04:56:42] gpu at end:
+0, 100 %, 23560 MiB
+1, 0 %, 15608 MiB
+[04:56:42] stall lines:
+ds4: run n=547 chunks=1 seq 1..1 snap=1 loop_passes=2\nds4: CUDA1 prompt attention on the tensor cores (sm_120)
+ds4: STALL 15.0s: main thread: a run of chunks: waiting for the devices; CUDA0: putting the chunk's layers on its streams (chunk 0, layer 24); CUDA1: its part of the run ended (chunk 0, layer 24); win_seq 1; D0 hf 0/0 ha; D1 hf 0/0 ha; S0 L2 rem 0 f 0/0 xa; S1 L8 rem 0 f 0/0 xa; S2 L14 rem 0 f 0/0 xa; S3 L20 rem 0 f 0/0 xa\n[maya] reading the prompt: 0 of 547 tokens, 20 s so far
+ds4: STALL 30.1s: main thread: a run of chunks: waiting for the devices; CUDA0: putting the chunk's layers on its streams (chunk 0, layer 24); CUDA1: its part of the run ended (chunk 0, layer 24); win_seq 1; D0 hf 0/0 ha; D1 hf 0/0 ha; S0 L2 rem 0 f 0/0 xa; S1 L8 rem 0 f 0/0 xa; S2 L14 rem 0 f 0/0 xa; S3 L20 rem 0 f 0/0 xa\n[maya] reading the prompt: 0 of 547 tokens, 40 s so far
+ds4: STALL 45.1s: main thread: a run of chunks: waiting for the devices; CUDA0: putting the chunk's layers on its streams (chunk 0, layer 24); CUDA1: its part of the run ended (chunk 0, layer 24); win_seq 1; D0 hf 0/0 ha; D1 hf 0/0 ha; S0 L2 rem 0 f 0/0 xa; S1 L8 rem 0 f 0/0 xa; S2 L14 rem 0 f 0/0 xa; S3 L20 rem 0 f 0/0 xa\n[maya] reading the prompt: 0 of 547 tokens, 50 s so far
+ds4: STALL 60.1s: main thread: a run of chunks: waiting for the devices; CUDA0: putting the chunk's layers on its streams (chunk 0, layer 24); CUDA1: its part of the run ended (chunk 0, layer 24); win_seq 1; D0 hf 0/0 ha; D1 hf 0/0 ha; S0 L2 rem 0 f 0/0 xa; S1 L8 rem 0 f 0/0 xa; S2 L14 rem 0 f 0/0 xa; S3 L20 rem 0 f 0/0 xa\n[maya] reading the prompt: 0 of 547 tokens, 70 s so far
+ds4: STALL 75.2s: main thread: a run of chunks: waiting for the devices; CUDA0: putting the chunk's layers on its streams (chunk 0, layer 24); CUDA1: its part of the run ended (chunk 0, layer 24); win_seq 1; D0 hf 0/0 ha; D1 hf 0/0 ha; S0 L2 rem 0 f 0/0 xa; S1 L8 rem 0 f 0/0 xa; S2 L14 rem 0 f 0/0 xa; S3 L20 rem 0 f 0/0 xa\n
+[04:56:42] prompt lines:
+ds4: STALL 15.0s: main thread: a run of chunks: waiting for the devices; CUDA0: putting the chunk's layers on its streams (chunk 0, layer 24); CUDA1: its part of the run ended (chunk 0, layer 24); win_seq 1; D0 hf 0/0 ha; D1 hf 0/0 ha; S0 L2 rem 0 f 0/0 xa; S1 L8 rem 0 f 0/0 xa; S2 L14 rem 0 f 0/0 xa; S3 L20 rem 0 f 0/0 xa\n[maya] reading the prompt: 0 of 547 tokens, 20 s so far
+[maya] reading the prompt: 0 of 547 tokens, 30 s so far
+ds4: STALL 30.1s: main thread: a run of chunks: waiting for the devices; CUDA0: putting the chunk's layers on its streams (chunk 0, layer 24); CUDA1: its part of the run ended (chunk 0, layer 24); win_seq 1; D0 hf 0/0 ha; D1 hf 0/0 ha; S0 L2 rem 0 f 0/0 xa; S1 L8 rem 0 f 0/0 xa; S2 L14 rem 0 f 0/0 xa; S3 L20 rem 0 f 0/0 xa\n[maya] reading the prompt: 0 of 547 tokens, 40 s so far
+ds4: STALL 45.1s: main thread: a run of chunks: waiting for the devices; CUDA0: putting the chunk's layers on its streams (chunk 0, layer 24); CUDA1: its part of the run ended (chunk 0, layer 24); win_seq 1; D0 hf 0/0 ha; D1 hf 0/0 ha; S0 L2 rem 0 f 0/0 xa; S1 L8 rem 0 f 0/0 xa; S2 L14 rem 0 f 0/0 xa; S3 L20 rem 0 f 0/0 xa\n[maya] reading the prompt: 0 of 547 tokens, 50 s so far
+[maya] reading the prompt: 0 of 547 tokens, 60 s so far
+ds4: STALL 60.1s: main thread: a run of chunks: waiting for the devices; CUDA0: putting the chunk's layers on its streams (chunk 0, layer 24); CUDA1: its part of the run ended (chunk 0, layer 24); win_seq 1; D0 hf 0/0 ha; D1 hf 0/0 ha; S0 L2 rem 0 f 0/0 xa; S1 L8 rem 0 f 0/0 xa; S2 L14 rem 0 f 0/0 xa; S3 L20 rem 0 f 0/0 xa\n[maya] reading the prompt: 0 of 547 tokens, 70 s so far
+./stall-trace.sh: line 50: 87296 Killed                  .venv/bin/python -m serve.server --engine maya --config "$OUT/stall-trace.json" --port 8094 > "$OUT/stall-trace-serve.out" 2>&1
+[04:57:45] restoring maya
+[04:58:02] done
