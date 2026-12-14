@@ -1,0 +1,151 @@
+// tests/ds4_prompt_mem_test.cpp - the DeepSeek engine's prompt-path and memory rules (src/ds4/ds4_prompt_mem.hpp),
+// each against the cases it was written for.  CPU only, no model.
+#include "../src/ds4/ds4_prompt_mem.hpp"
+
+#include <cstdio>
+
+namespace d = maya::ds4;
+
+static int fails = 0;
+#define CHECK(c)                                                       \
+    do {                                                               \
+        if (!(c)) {                                                    \
+            std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c);   \
+            ++fails;                                                   \
+        }                                                              \
+    } while (0)
+
+int main() {
+    {   // switches: unset / empty -1, else 0 or 1
+        CHECK(d::tri_of(nullptr) == -1 && d::tri_of("") == -1);
+        CHECK(d::tri_of("0") == 0 && d::tri_of("1") == 1 && d::tri_of("2") == 1);
+    }
+    {   // the path by length: off unless asked, 96 by default, length:N moves it, never below one token
+        CHECK(d::prompt_pick_length(nullptr) == 0);
+        CHECK(d::prompt_pick_length("") == 0);
+        CHECK(d::prompt_pick_length("adaptive") == 0);
+        CHECK(d::prompt_pick_length("lengthy") == 0);
+        CHECK(d::prompt_pick_length("length:") == 0);
+        CHECK(d::prompt_pick_length("length") == 96);
+        CHECK(d::prompt_pick_length("length:400") == 400);
+        CHECK(d::prompt_pick_length("length:0") == 1 && d::prompt_pick_length("length:-5") == 1);
+        const int m = d::prompt_pick_length("length");
+        for (int rep = 0; rep < 3; ++rep) {   // (the same prompt, the same path, every time)
+            CHECK(!d::prompt_by_length(2, m));
+            CHECK(!d::prompt_by_length(28, m));
+            CHECK(!d::prompt_by_length(95, m));
+            CHECK(d::prompt_by_length(96, m));
+            CHECK(d::prompt_by_length(8192, m));
+        }
+    }
+    {   // the chunk fallback: halves in whole 16s down to 256, then windows (0)
+        CHECK(d::chunk_fallback(16384) == 8192);
+        CHECK(d::chunk_fallback(4096) == 2048);
+        CHECK(d::chunk_fallback(1000) == 496);
+        CHECK(d::chunk_fallback(512) == 256);
+        CHECK(d::chunk_fallback(511) == 0 && d::chunk_fallback(256) == 0 && d::chunk_fallback(0) == 0);
+        int c = 16384, tries = 0;
+        while (c > 0) c = d::chunk_fallback(c), ++tries;
+        CHECK(tries == 7);   // 8192 4096 2048 1024 512 256 0
+    }
+    {   // the staging ring: 64 MB a GB of the device's room, 400 to 1200 MB
+        const double GB = 1e9;
+        CHECK(d::staging_ring_mb(0.0) == 400 && d::staging_ring_mb(-5 * GB) == 400);
+        CHECK(d::staging_ring_mb(4 * GB) == 400);
+        CHECK(d::staging_ring_mb(6.25 * GB) == 400);
+        CHECK(d::staging_ring_mb(10 * GB) == 640);
+        CHECK(d::staging_ring_mb(18.75 * GB) == 1200);
+        CHECK(d::staging_ring_mb(80 * GB) == 1200);
+    }
+    {   // the ring's slots by the link (#609): ~10 ms of it a batch, 1 to 400 MB's worth, at most 1/16 of the room
+        const double GB = 1e9;
+        const size_t v100 = 6912000, cmp = 10234000, l40s = 18800640;   // (an expert blob: 256-aligned stride)
+        CHECK(d::ring_slots(0, v100, 0, 4) == 4 * (int) (((size_t) 400 << 20) / v100 / 4));   // (not measured: 400 MB)
+        CHECK(d::ring_slots(11.5 * GB, v100, 22 * GB, 4) == 60);   // (PCIe 3 x16: the 400 MB ring, as before)
+        CHECK(d::ring_slots(1.63 * GB, cmp, 50 * GB, 4) == 4);     // (Gen2 x4: one a batch)
+        CHECK(d::ring_slots(6.2 * GB, cmp, 50 * GB, 4) == 4);      // (Gen2 x16: 1.65 ms an expert - one a batch, #609)
+        CHECK(d::ring_slots(8.0 * GB, v100, 50 * GB, 4) == 44);    // (0.86 ms an expert: ~10 ms a batch, 11)
+        CHECK(d::ring_slots(6.0 * GB, v100, 50 * GB, 4) == 4);     // (1.15 ms an expert: one a batch)
+        const size_t x3full = 13312512;                              // (EXL3 2.9 bpw, a whole expert: 12.7 MB)
+        CHECK(d::ring_slots(12.3 * GB, x3full, 28 * GB, 4) == 28);   // (1.03 ms on PCIe 3 x16: the link-sized batch, 7)
+        CHECK(d::ring_slots(7.9 * GB, x3full, 28 * GB, 4) == 4);     // (under 8 GB/s: one a batch, as before)
+        CHECK(d::ring_slots(12.3 * GB, x3full, 28 * GB, 4, 1e300) == 4);   // (MAYA_DS4_RING_FAST_LINK=0: one a batch)
+        {   // #1143: 6.4 MB experts on links that read 6.4-6.8 GB/s from one start to the next: one answer for all of them
+            const size_t x3 = 6400000;
+            for (double g = 6.45; g <= 6.81; g += 0.1) CHECK(d::ring_slots(g * GB, x3, 28 * GB, 4) == 40);
+            CHECK(d::ring_slots(5.6 * GB, x3, 28 * GB, 4) == 4);   // (1.14 ms an expert: still one a batch)
+        }
+        CHECK(d::ring_slots(25 * GB, l40s, 30 * GB, 4) == 20);     // (PCIe 4 x16, big blobs: 400 MB, as before)
+        CHECK(d::ring_slots(11.5 * GB, v100, 1 * GB, 4) == 8);     // (1 GB of room: 62 MB, 2 a batch)
+        CHECK(d::ring_slots(11.5 * GB, v100, 0.01 * GB, 4) == 4);  // (at least one a batch)
+        CHECK(d::ring_slots(11.5 * GB, 0, 0, 4) == 4);
+    }
+    {   // --mmap-experts auto beside an integrated GPU: none, unless DS4_COPY_ALL=1 (and they fit); =0 never
+        const double GB = 1e9, spare = 8.0 * (1ull << 30);
+        CHECK(d::copy_all_auto(100 * GB, 200 * GB, spare, false, -1));
+        CHECK(!d::copy_all_auto(195 * GB, 200 * GB, spare, false, -1));   // (fits, but not with the spare)
+        CHECK(!d::copy_all_auto(100 * GB, 200 * GB, spare, true, -1));
+        CHECK(d::copy_all_auto(100 * GB, 200 * GB, spare, true, 1));
+        CHECK(!d::copy_all_auto(195 * GB, 200 * GB, spare, true, 1));
+        CHECK(!d::copy_all_auto(100 * GB, 200 * GB, spare, false, 0));
+        CHECK(!d::copy_all_auto(100 * GB, 200 * GB, spare, true, 0));
+    }
+    {   // --mmap-experts auto, a part: when not all fit with the spare and the RAM holds at least part_min of them
+        const double GB = 1e9, spare = 8.0 * (1ull << 30), m = d::kAutoPartMin;
+        CHECK(d::copy_part_auto(116.9 * GB, 111.3 * GB, spare, m, false, -1));    // (#1075: 128 GB, one R9700)
+        CHECK(d::copy_part_auto(116.9 * GB, 120.0 * GB, spare, m, false, -1));    // (fits, but not with the spare)
+        CHECK(!d::copy_part_auto(116.9 * GB, 130.0 * GB, spare, m, false, -1));   // (all of them: copy_all_auto's)
+        CHECK(!d::copy_part_auto(116.9 * GB, 50.0 * GB, spare, m, false, -1));    // (64 GB: a small part, none)
+        CHECK(!d::copy_part_auto(116.9 * GB, 20.0 * GB, spare, m, false, -1));    // (32 GB)
+        CHECK(!d::copy_part_auto(116.9 * GB, 111.3 * GB, spare, m, true, -1));    // (integrated GPU)
+        CHECK(d::copy_part_auto(116.9 * GB, 111.3 * GB, spare, m, true, 1));
+        CHECK(!d::copy_part_auto(116.9 * GB, 111.3 * GB, spare, m, false, 0));
+        CHECK(!d::copy_part_auto(116.9 * GB, 111.3 * GB, spare, 1.01, false, -1));   // (above 1: never a part)
+        CHECK(!d::copy_part_auto(116.9 * GB, 120.0 * GB, spare, 1.01, false, -1));   // (above 1 even when can > all)
+        CHECK(d::copy_part_auto(116.9 * GB, 50.0 * GB, spare, 0.4, false, -1));
+        CHECK(!d::copy_part_auto(0, 50.0 * GB, spare, m, false, -1));
+        CHECK(!d::copy_part_auto(116.9 * GB, 0.0, spare, 0.0, false, -1));
+        CHECK(d::copy_part_min(nullptr) == m);
+        CHECK(d::copy_part_min("") == m);
+        CHECK(d::copy_part_min("abc") == m);
+        CHECK(d::copy_part_min("0.5x") == m);
+        CHECK(d::copy_part_min("-0.1") == m);
+        CHECK(d::copy_part_min("nan") == m);
+        CHECK(d::copy_part_min("0") == 0.0);
+        CHECK(d::copy_part_min("0.85") == 0.85);
+        CHECK(d::copy_part_min("1.01") == 1.01);
+    }
+    {   // the huge-page arena: unset -> only when the reserved pool holds every copy; 0 / 1 force it
+        const uint64_t GiB = 1ull << 30, page = 2ull << 20, need = 150 * GiB;
+        CHECK(!d::copy_hugetlb_on(-1, 0, need));             // (no pool: the ordinary arena, as before)
+        CHECK(!d::copy_hugetlb_on(-1, need - page, need));   // (one page short)
+        CHECK(d::copy_hugetlb_on(-1, need, need));
+        CHECK(d::copy_hugetlb_on(-1, 160 * GiB, need));
+        CHECK(!d::copy_hugetlb_on(-1, 160 * GiB, 0));        // (no copies)
+        CHECK(!d::copy_hugetlb_on(0, 160 * GiB, need));
+        CHECK(d::copy_hugetlb_on(1, 0, need));
+        CHECK(d::round_up(1, page) == page && d::round_up(page, page) == page);
+        CHECK(d::round_up(page + 1, page) == 2 * page && d::round_up(0, page) == 0);
+    }
+    {   // an integrated GPU's room: MemAvailable less the headroom when larger, the driver's figure otherwise, at most
+        // the device's total
+        const uint64_t GiB = 1ull << 30, head = 6 * GiB, tot = 120 * GiB, unknown = ~uint64_t{0};
+        CHECK(d::uma_free(55 * GiB, tot, 115 * GiB, head) == 109 * GiB);
+        CHECK(d::uma_free(55 * GiB, tot, 60 * GiB, head) == 55 * GiB);
+        CHECK(d::uma_free(55 * GiB, tot, unknown, head) == 55 * GiB);      // (MemAvailable not known)
+        CHECK(d::uma_free(55 * GiB, tot, 5 * GiB, head) == 55 * GiB);      // (less than the headroom)
+        CHECK(d::uma_free(55 * GiB, 100 * GiB, 200 * GiB, head) == 100 * GiB);
+    }
+    {   // #794: the pin took a GPU's room - near empty after it, or its free read failed after a good one
+        CHECK(d::pin_took_vram(1412, 0, 256));       // (the reports: ~1.4 GB free without the pin, 0 with it)
+        CHECK(d::pin_took_vram(1412, -1, 256));      // (the read failed after the pin)
+        CHECK(d::pin_took_vram(256, 255, 256));
+        CHECK(!d::pin_took_vram(1412, 1400, 256));   // (a few MiB less: not the failure)
+        CHECK(!d::pin_took_vram(1412, 300, 256));
+        CHECK(!d::pin_took_vram(200, 0, 256));       // (already near empty before: not the pin's doing)
+        CHECK(!d::pin_took_vram(-1, 0, 256));        // (nothing to compare with)
+        CHECK(!d::pin_took_vram(1412, 0, 0));        // (the check off)
+    }
+    if (fails == 0) std::printf("ds4 prompt / memory rules: ok\n");
+    return fails == 0 ? 0 : 1;
+}
