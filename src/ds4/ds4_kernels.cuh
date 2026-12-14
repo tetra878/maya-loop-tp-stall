@@ -566,10 +566,12 @@ void xfer_put(const Xfer& x, unsigned* flag, unsigned seq, unsigned* cnt, cudaSt
 // Windows (WDDM, CUDA and HIP alike) holds launches back until the host waits or queries the stream: the work queued on
 // `s` submitted now (cudaStreamQuery, which does not wait).  Elsewhere nothing.  DS4_WIN_SUBMIT=0: off (A/B tests)
 void win_submit(cudaStream_t s);
-void xfer_get(const Xfer& x, const unsigned* flag, unsigned seq, cudaStream_t s);
+void xfer_get(const Xfer& x, const unsigned* flag, unsigned seq, cudaStream_t s,
+              const unsigned* abort = nullptr);
 /// Waits (one thread) until flags[i * stride] >= seq for i < n (a pipelined chunk's readers have taken a buffer);
 /// set_flag: *flag = v after a system fence (a reader's acknowledgement).
-void wait_flags(const unsigned* flags, int n, int stride, unsigned seq, cudaStream_t s);
+void wait_flags(const unsigned* flags, int n, int stride, unsigned seq, cudaStream_t s,
+                const unsigned* abort = nullptr);
 void set_flag(unsigned* flag, unsigned v, cudaStream_t s);
 /// A tensor-parallel group's all-reduce: host-mapped rows data[member][slot] (stride floats), flags[member][slot]
 /// (32 apart).  x (n floats, n % 4 == 0: this member's partial) -> the sum of the nm members' partials in member order,
@@ -587,6 +589,8 @@ struct ArGroup {
     // (2: FP16 on the wire)
     unsigned* pflags = nullptr;
     int ar2 = 0;
+    // host-mapped abort flag (0: live, non-zero: a peer failed, end collective spin-waits cleanly)
+    const unsigned* abort = nullptr;
 };
 constexpr int kArBlocks = 64;
 constexpr int kAr2Blocks = 64;
@@ -640,6 +644,7 @@ struct PeerAr {
     PeerArFailure* failure = nullptr; // optional first-timeout record; read only after stream synchronization
     size_t stride = 0;
     uint64_t timeout_ticks = 0; // HIP wall_clock64 ticks, calibrated with hipDeviceAttributeWallClockRate.
+    const unsigned* abort = nullptr; // optional host-mapped abort flag (non-zero: wake spin-wait)
 };
 bool allreduce_peer(float* x, int n, const PeerAr& a, int mi, unsigned seq, cudaStream_t s);
 /// load the transports' kernels on the current device before any of them spins (CUDA lazy loading; HIP: no-op)

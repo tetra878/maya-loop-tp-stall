@@ -4019,26 +4019,33 @@ __global__ void __launch_bounds__(kThreads) xfer_put_kernel(const Xfer x, unsign
     }
 }
 
-__device__ __forceinline__ void wait_at_least(const unsigned* flag, unsigned seq) {
+__device__ __forceinline__ bool wait_at_least(const unsigned* flag, unsigned seq, const unsigned* abort = nullptr) {
+    unsigned spins = 0;
     while ((int) (*(volatile const unsigned*) flag - seq) < 0) {
+        if (abort != nullptr && (++spins & 1023u) == 0u && *(volatile const unsigned*) abort != 0u) return false;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
         __nanosleep(100);
 #endif
     }
+    return true;
 }
 
-__global__ void __launch_bounds__(kThreads) xfer_get_kernel(const Xfer x, const unsigned* flag, unsigned seq) {
+__global__ void __launch_bounds__(kThreads) xfer_get_kernel(const Xfer x, const unsigned* flag, unsigned seq,
+                                                            const unsigned* abort) {
     pdl_wait();
-    if (threadIdx.x == 0) wait_at_least(flag, seq);
+    __shared__ int ok;
+    if (threadIdx.x == 0) ok = wait_at_least(flag, seq, abort) ? 1 : 0;
     __syncthreads();
     pdl_trigger();   // (after the wait, as wait_seq_kernel's)
+    if (!ok) return;
     xfer_copy(x, true);
 }
 
-__global__ void wait_flags_kernel(const unsigned* flags, int n, int stride, unsigned seq) {
+__global__ void wait_flags_kernel(const unsigned* flags, int n, int stride, unsigned seq, const unsigned* abort) {
     pdl_wait();
     if (threadIdx.x != 0) return;
-    for (int i = 0; i < n; ++i) wait_at_least(flags + (size_t) i * stride, seq);
+    for (int i = 0; i < n; ++i)
+        if (!wait_at_least(flags + (size_t) i * stride, seq, abort)) break;
     __threadfence_system();
     pdl_trigger();   // (after the wait, as wait_seq_kernel's)
 }
@@ -4063,8 +4070,10 @@ __global__ void set_flag_kernel(unsigned* flag, unsigned v) {
 // PCIe whatever nm is, where every member reading every other row grows with nm
 __global__ void __launch_bounds__(kThreads) ar_rs_kernel(float* x, int n4, float* rows, float* sums, size_t stride,
                                                         unsigned* bflags, int nm, int mi, int slot, int slots,
-                                                        unsigned seq) {
+                                                        unsigned seq, const unsigned* abort) {
     pdl_wait();   // (no pdl_trigger: it waits for the other members mid-kernel - wait_seq_kernel's rule)
+    __shared__ int aborted;
+    if (threadIdx.x == 0) aborted = 0;
     float4* x4 = (float4*) x;
     const int per = (n4 + (int) gridDim.x - 1) / (int) gridDim.x;
     const int lo = blockIdx.x * per, hi = min(n4, lo + per), cs = (hi - lo + nm - 1) / nm;
@@ -4081,8 +4090,10 @@ __global__ void __launch_bounds__(kThreads) ar_rs_kernel(float* x, int n4, float
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) *(volatile unsigned*) rflag(mi) = seq;
-    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(rflag(threadIdx.x), seq);
+    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi)
+        if (!wait_at_least(rflag(threadIdx.x), seq, abort)) atomicOr(&aborted, 1);
     __syncthreads();
+    if (aborted) return;
     const int c0 = min(hi, lo + mi * cs), c1 = min(hi, c0 + cs);
     for (int q = c0 + threadIdx.x; q < c1; q += blockDim.x) {
         float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -4102,8 +4113,10 @@ __global__ void __launch_bounds__(kThreads) ar_rs_kernel(float* x, int n4, float
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) *(volatile unsigned*) sflag(mi) = seq;
-    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(sflag(threadIdx.x), seq);
+    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi)
+        if (!wait_at_least(sflag(threadIdx.x), seq, abort)) atomicOr(&aborted, 1);
     __syncthreads();
+    if (aborted) return;
     for (int q = lo + threadIdx.x; q < hi; q += blockDim.x)
         if (q < c0 || q >= c1) x4[q] = ld_fresh(sum + q);
 }
@@ -4125,8 +4138,10 @@ __device__ __forceinline__ float4 sat4(float4 v) {   // (FP16's range: a partial
 }
 __global__ void __launch_bounds__(kThreads) ar_rs16_kernel(float* x, int n4, float* rows, float* sums, size_t stride,
                                                           unsigned* bflags, int nm, int mi, int slot, int slots,
-                                                          unsigned seq) {
+                                                          unsigned seq, const unsigned* abort) {
     pdl_wait();   // (no pdl_trigger: it waits for the other members mid-kernel - wait_seq_kernel's rule)
+    __shared__ int aborted;
+    if (threadIdx.x == 0) aborted = 0;
     float4* x4 = (float4*) x;
     const int per = (n4 + (int) gridDim.x - 1) / (int) gridDim.x;
     const int lo = blockIdx.x * per, hi = min(n4, lo + per), cs = (hi - lo + nm - 1) / nm;
@@ -4143,8 +4158,10 @@ __global__ void __launch_bounds__(kThreads) ar_rs16_kernel(float* x, int n4, flo
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) *(volatile unsigned*) rflag(mi) = seq;
-    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(rflag(threadIdx.x), seq);
+    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi)
+        if (!wait_at_least(rflag(threadIdx.x), seq, abort)) atomicOr(&aborted, 1);
     __syncthreads();
+    if (aborted) return;
     const int c0 = min(hi, lo + mi * cs), c1 = min(hi, c0 + cs);
     for (int q = c0 + threadIdx.x; q < c1; q += blockDim.x) {
         float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -4166,8 +4183,10 @@ __global__ void __launch_bounds__(kThreads) ar_rs16_kernel(float* x, int n4, flo
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) *(volatile unsigned*) sflag(mi) = seq;
-    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(sflag(threadIdx.x), seq);
+    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi)
+        if (!wait_at_least(sflag(threadIdx.x), seq, abort)) atomicOr(&aborted, 1);
     __syncthreads();
+    if (aborted) return;
     for (int q = lo + threadIdx.x; q < hi; q += blockDim.x)
         if (q < c0 || q >= c1) x4[q] = from_h4(ld_fresh(sum + q));
 }
@@ -4274,12 +4293,19 @@ __global__ void ar_from16_kernel(float4* x, const uint2* __restrict__ h, int n4,
 // x[i] = the members' partials summed in member order (this member's from x, the others' from their host rows)
 __global__ void __launch_bounds__(kThreads) ar_sum_kernel(float* x, int n4, const float* peers, size_t stride,
                                                          const unsigned* flags, int nm, int mi, int slot, int slots,
-                                                         unsigned seq) {
+                                                         unsigned seq, const unsigned* abort) {
     pdl_wait();   // (no pdl_trigger: it waits for the other members mid-kernel - wait_seq_kernel's rule)
-    if (threadIdx.x == 0)
+    __shared__ int ok;
+    if (threadIdx.x == 0) {
+        ok = 1;
         for (int m = 0; m < nm; ++m)
-            if (m != mi) wait_at_least(flags + ((size_t) m * slots + slot) * 32, seq);
+            if (m != mi && !wait_at_least(flags + ((size_t) m * slots + slot) * 32, seq, abort)) {
+                ok = 0;
+                break;
+            }
+    }
     __syncthreads();
+    if (!ok) return;
     for (int q = blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x) {
         float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         for (int m = 0; m < nm; ++m) {
@@ -4320,7 +4346,13 @@ __global__ void __launch_bounds__(kThreads) ar_peer_kernel(float* x, int n4, Pee
         const uint64_t begin = uint64_t(wall_clock64());
         ready = 1;
         unsigned observed;
+        unsigned spins = 0;
         while (int((observed = *reinterpret_cast<const volatile unsigned*>(a.flags + fi)) - seq) < 0) {
+            if (a.abort != nullptr && (++spins & 1023u) == 0u && *(volatile const unsigned*) a.abort != 0u) {
+                atomicOr(a.error, 1u);
+                ready = 0;
+                break;
+            }
             const uint64_t elapsed = uint64_t(wall_clock64()) - begin;
             if (elapsed >= a.timeout_ticks) {
                 if ((atomicOr(a.error, 1u) & 1u) == 0 && a.failure != nullptr) {
@@ -4405,7 +4437,8 @@ __device__ __forceinline__ void hc_post4(const float4 v, int t, int e0, const Hc
 template <bool F16, bool kPost = false>
 __global__ void __launch_bounds__(kThreads) ar2_kernel(float* x, int n4, float* rows, size_t stride, unsigned* pflags,
                                                       int mi, int slot, int slots, unsigned seq,
-                                                      HcPost hp = HcPost()) {
+                                                      HcPost hp = HcPost(), const unsigned* abort = nullptr) {
+    __shared__ int ok;
     float4* x4 = (float4*) x;
     const int per = (n4 + (int) gridDim.x - 1) / (int) gridDim.x;
     const int lo = min(n4, (int) blockIdx.x * per), hi = min(n4, lo + per);
@@ -4426,8 +4459,10 @@ __global__ void __launch_bounds__(kThreads) ar2_kernel(float* x, int n4, float* 
             if (threadIdx.x == 0) *(volatile unsigned*) flag(mi) = base + (unsigned) k + 1u;
         }
         if (k > 0) {   // sum piece k - 1, once the other member flagged it
-            if (threadIdx.x == 0) wait_at_least(flag(1 - mi), base + (unsigned) k);
+            if (k == np) __syncthreads();   // (k < np synced above; keep ok free of WAR before thread 0 rewrites it)
+            if (threadIdx.x == 0) ok = wait_at_least(flag(1 - mi), base + (unsigned) k, abort) ? 1 : 0;
             __syncthreads();
+            if (!ok) return;
             const int q1 = min(hi, lo + k * kAr2Piece);
             for (int q = lo + (k - 1) * kAr2Piece + (int) threadIdx.x; q < q1; q += blockDim.x) {
                 const float4 a = F16 ? from_h4(to_h4(sat4(x4[q]))) : x4[q];
@@ -5939,15 +5974,15 @@ void win_submit(cudaStream_t s) {
     (void) s;
 #endif
 }
-void xfer_get(const Xfer& x, const unsigned* flag, unsigned seq, cudaStream_t s) {
+void xfer_get(const Xfer& x, const unsigned* flag, unsigned seq, cudaStream_t s, const unsigned* abort) {
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the hand-off's sequence)
     const size_t total = xfer_units(x);
     const int blocks = (int) std::max<size_t>(1, std::min<size_t>(64, (total + kThreads - 1) / kThreads));
-    pdl_launch(xfer_get_kernel, blocks, kThreads, 0, s, x, flag, seq);
+    pdl_launch(xfer_get_kernel, blocks, kThreads, 0, s, x, flag, seq, abort);
 }
-void wait_flags(const unsigned* flags, int n, int stride, unsigned seq, cudaStream_t s) {
+void wait_flags(const unsigned* flags, int n, int stride, unsigned seq, cudaStream_t s, const unsigned* abort) {
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the flags' sequences)
-    if (n > 0) pdl_launch(wait_flags_kernel, 1, 32, 0, s, flags, n, stride, seq);
+    if (n > 0) pdl_launch(wait_flags_kernel, 1, 32, 0, s, flags, n, stride, seq, abort);
 }
 void set_flag(unsigned* flag, unsigned v, cudaStream_t s) {
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the flag's value)
@@ -5967,10 +6002,10 @@ bool allreduce_post(float* x, int n, const ArGroup& a, int mi, unsigned seq, uns
         const int blocks = std::max(1, std::min(kAr2Blocks, cdiv(n4, kThreads)));
         if (a.ar2 == 2)
             raw_launch(ar2_kernel<true, true>, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot,
-                       a.slots, seq, hp);
+                       a.slots, seq, hp, a.abort);
         else
             raw_launch(ar2_kernel<false, true>, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot,
-                       a.slots, seq, hp);
+                       a.slots, seq, hp, a.abort);
         return true;
     }
     allreduce(x, n, a, mi, seq, cnt, s);
@@ -5984,10 +6019,10 @@ void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
         const int blocks = std::max(1, std::min(kAr2Blocks, cdiv(n4, kThreads)));
         if (a.ar2 == 2)
             raw_launch(ar2_kernel<true>, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot,
-                       a.slots, seq, HcPost());   // (the kernel's defaulted tail, spelled out: a function pointer
+                       a.slots, seq, HcPost(), a.abort);   // (the kernel's defaulted tail, spelled out: a function pointer
         else   //  carries no defaults, and the hook needs the count the kernel itself takes)
             raw_launch(ar2_kernel<false>, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot,
-                       a.slots, seq, HcPost());
+                       a.slots, seq, HcPost(), a.abort);
         return;
     }
     if (a.nm > 2 && a.sums != nullptr && a.bflags != nullptr) {   // (the reduce-scatter: ar_rs_kernel)
@@ -5998,9 +6033,9 @@ void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
         const int n4 = n / 4;
         const int blocks = std::max(1, std::min(kArBlocks, cdiv(n4, kThreads)));
         if (f16)
-            pdl_launch(ar_rs16_kernel, blocks, kThreads, 0, s, x, n4, a.data, a.sums, a.stride, a.bflags, a.nm, mi, slot, a.slots, seq);
+            pdl_launch(ar_rs16_kernel, blocks, kThreads, 0, s, x, n4, a.data, a.sums, a.stride, a.bflags, a.nm, mi, slot, a.slots, seq, a.abort);
         else
-            pdl_launch(ar_rs_kernel, blocks, kThreads, 0, s, x, n4, a.data, a.sums, a.stride, a.bflags, a.nm, mi, slot, a.slots, seq);
+            pdl_launch(ar_rs_kernel, blocks, kThreads, 0, s, x, n4, a.data, a.sums, a.stride, a.bflags, a.nm, mi, slot, a.slots, seq, a.abort);
         return;
     }
     Xfer xp;
@@ -6011,7 +6046,7 @@ void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
     xfer_put(xp, a.flags + ((size_t) mi * a.slots + slot) * 32, seq, cnt, s);
     const int n4 = n / 4;
     const int blocks = std::max(1, std::min(64, cdiv(n4, kThreads)));
-    pdl_launch(ar_sum_kernel, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.flags, a.nm, mi, slot, a.slots, seq);
+    pdl_launch(ar_sum_kernel, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.flags, a.nm, mi, slot, a.slots, seq, a.abort);
 }
 
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
@@ -6088,7 +6123,7 @@ static void allreduce_dma_f32(float* x, int n, const ArGroup& a, int mi, unsigne
     for (int p = 0; p < kArPieces; ++p) {
         int p0, p1, q0, q1;
         piece(p, p0, p1, q0, q1);
-        pdl_launch(wait_flags_kernel, 1, 32, 0, s, rfp(p), nm, fs, seq);
+        pdl_launch(wait_flags_kernel, 1, 32, 0, s, rfp(p), nm, fs, seq, a.abort);
         if (q1 > q0)
             pdl_launch(ar_sum_zc_kernel, std::max(1, std::min(ar_zc_blocks(), cdiv(q1 - q0, kThreads))), kThreads, 0, s, x4, (const float4*) hrow(0), a.slots * a.stride / 4, nm, mi, q0, q1);
         cudaEventRecord(aux->ev[1 + p], s);
@@ -6103,7 +6138,7 @@ static void allreduce_dma_f32(float* x, int n, const ArGroup& a, int mi, unsigne
     for (int p = 0; p < kArPieces; ++p) {
         int p0, p1, q0, q1;
         piece(p, p0, p1, q0, q1);
-        pdl_launch(wait_flags_kernel, 1, 32, 0, s, sfp(p), nm, fs, seq);
+        pdl_launch(wait_flags_kernel, 1, 32, 0, s, sfp(p), nm, fs, seq, a.abort);
         if (p1 > p0)
             pdl_launch(ar_from_zc_kernel, std::max(1, std::min(ar_zc_blocks(), cdiv(p1 - p0, kThreads))), kThreads, 0, s, x4, (const float4*) hsum, p1, q0, q1, p0);
     }
@@ -6164,7 +6199,7 @@ void allreduce_dma(float* x, int n, const ArGroup& a, int mi, unsigned seq, void
         for (int p = 0; p < kArPieces; ++p) {
             int p0, p1, q0, q1;
             piece(p, p0, p1, q0, q1);
-            pdl_launch(wait_flags_kernel, 1, 32, 0, s, rfp(p), nm, fs, seq);
+            pdl_launch(wait_flags_kernel, 1, 32, 0, s, rfp(p), nm, fs, seq, a.abort);
             if (q1 > q0)
                 pdl_launch(ar_sum16_zc_kernel, std::max(1, std::min(ar_zc_blocks(), cdiv(q1 - q0, kThreads))), kThreads, 0, s, (float4*) x, own, hrow(0), a.slots * a.stride / 2, nm, mi, q0, q1);
             cudaEventRecord(aux->ev[1 + p], s);
@@ -6179,7 +6214,7 @@ void allreduce_dma(float* x, int n, const ArGroup& a, int mi, unsigned seq, void
         for (int p = 0; p < kArPieces; ++p) {
             int p0, p1, q0, q1;
             piece(p, p0, p1, q0, q1);
-            pdl_launch(wait_flags_kernel, 1, 32, 0, s, sfp(p), nm, fs, seq);
+            pdl_launch(wait_flags_kernel, 1, 32, 0, s, sfp(p), nm, fs, seq, a.abort);
             if (p1 > p0)
                 pdl_launch(ar_from16_zc_kernel, std::max(1, std::min(ar_zc_blocks(), cdiv(p1 - p0, kThreads))), kThreads, 0, s, (float4*) x, hsum, p1, q0, q1, p0);
         }
@@ -6188,7 +6223,7 @@ void allreduce_dma(float* x, int n, const ArGroup& a, int mi, unsigned seq, void
     if (c0 > 0) cudaMemcpyAsync(hrow(mi), own, (size_t) c0 * 8, cudaMemcpyDefault, s);   // (the others' slices)
     if (c1 < n4) cudaMemcpyAsync(hrow(mi) + c1, own + c1, (size_t) (n4 - c1) * 8, cudaMemcpyDefault, s);
     pdl_launch(set_flag_kernel, 1, 1, 0, s, rf + (size_t) mi * fs, seq);
-    pdl_launch(wait_flags_kernel, 1, 32, 0, s, rf, nm, fs, seq);
+    pdl_launch(wait_flags_kernel, 1, 32, 0, s, rf, nm, fs, seq, a.abort);
     if (nm <= std::min(8, zc_max)) {
         const int nb = std::max(1, std::min(ar_zc_blocks(), cdiv(c1 - c0, kThreads)));
         if (c1 > c0) {
@@ -6196,7 +6231,7 @@ void allreduce_dma(float* x, int n, const ArGroup& a, int mi, unsigned seq, void
             cudaMemcpyAsync(hsum + c0, own + c0, (size_t) (c1 - c0) * 8, cudaMemcpyDefault, s);
         }
         pdl_launch(set_flag_kernel, 1, 1, 0, s, sf + (size_t) mi * fs, seq);
-        pdl_launch(wait_flags_kernel, 1, 32, 0, s, sf, nm, fs, seq);
+        pdl_launch(wait_flags_kernel, 1, 32, 0, s, sf, nm, fs, seq, a.abort);
         pdl_launch(ar_from16_zc_kernel, std::min(blocks, ar_zc_blocks()), kThreads, 0, s, (float4*) x, hsum, n4, c0, c1, 0);
         return;
     }
@@ -6208,7 +6243,7 @@ void allreduce_dma(float* x, int n, const ArGroup& a, int mi, unsigned seq, void
         cudaMemcpyAsync(hsum + c0, own + c0, (size_t) (c1 - c0) * 8, cudaMemcpyDefault, s);
     }
     pdl_launch(set_flag_kernel, 1, 1, 0, s, sf + (size_t) mi * fs, seq);
-    pdl_launch(wait_flags_kernel, 1, 32, 0, s, sf, nm, fs, seq);
+    pdl_launch(wait_flags_kernel, 1, 32, 0, s, sf, nm, fs, seq, a.abort);
     if (c0 > 0) cudaMemcpyAsync(own, hsum, (size_t) c0 * 8, cudaMemcpyDefault, s);
     if (c1 < n4) cudaMemcpyAsync(own + c1, hsum + c1, (size_t) (n4 - c1) * 8, cudaMemcpyDefault, s);
     pdl_launch(ar_from16_kernel, blocks, kThreads, 0, s, (float4*) x, own, n4, c0, c1);
@@ -6304,12 +6339,23 @@ struct HostReducer::Impl {
                 const size_t h0 = (size_t) std::min(n4, p * P4) * 4, h1 = (size_t) std::min(n4, (p + 1) * P4) * 4;
                 const unsigned* rf = a.bflags + ((size_t) slot * kArBlocks + p) * 8;
                 const auto tw = std::chrono::steady_clock::now();
-                for (int m = 0; m < nm; ++m) {   // (every member's piece out: its flag, after its copy)
+                bool aborted = false;
+                for (int m = 0; m < nm && !aborted; ++m) {   // (every member's piece out: its flag, after its copy)
                     int spins = 0;
                     while ((int) (*(volatile const unsigned*) (rf + (size_t) m * fs) - seq) < 0) {
+                        if (a.abort != nullptr && *(volatile const unsigned*) a.abort != 0u) {
+                            aborted = true;
+                            break;
+                        }
                         if (++spins > 2000) std::this_thread::sleep_for(std::chrono::microseconds(20));
                         else cpu_relax();
                     }
+                }
+                if (aborted) {
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    for (int q = p; q < NP; ++q)
+                        *(volatile unsigned*) (a.bflags + (((size_t) nm * a.slots + slot) * kArBlocks + q) * 8) = seq;
+                    break;
                 }
                 std::atomic_thread_fence(std::memory_order_acquire);
                 const auto ts = std::chrono::steady_clock::now();
@@ -6436,7 +6482,7 @@ void allreduce_host(float* x, int n, const ArGroup& a, const HostReducer& hr, in
             if (!ok) {   // (the driver refused the wait: this piece on, as the kernels read them)
                 for (int q = p; q < NP; ++q) {
                     const int q0 = std::min(n4, q * P4), q1 = std::min(n4, q0 + P4);
-                    pdl_launch(wait_flags_kernel, 1, 32, 0, s, a.bflags + (((size_t) nm * a.slots + slot) * kArBlocks + q) * 8, 1, 0, seq);
+                    pdl_launch(wait_flags_kernel, 1, 32, 0, s, a.bflags + (((size_t) nm * a.slots + slot) * kArBlocks + q) * 8, 1, 0, seq, a.abort);
                     if (q1 > q0)
                         pdl_launch(ar_from16_zc_kernel, std::max(1, std::min(ar_zc_blocks(), cdiv(q1 - q0, kThreads))), kThreads, 0, s, (float4*) x, hsum, q1, q1, q1, q0);
                 }
@@ -6447,7 +6493,7 @@ void allreduce_host(float* x, int n, const ArGroup& a, const HostReducer& hr, in
 #endif
     for (int p = 0; p < NP; ++p) {
         const int p0 = std::min(n4, p * P4), p1 = std::min(n4, p0 + P4);
-        pdl_launch(wait_flags_kernel, 1, 32, 0, s, a.bflags + (((size_t) nm * a.slots + slot) * kArBlocks + p) * 8, 1, 0, seq);
+        pdl_launch(wait_flags_kernel, 1, 32, 0, s, a.bflags + (((size_t) nm * a.slots + slot) * kArBlocks + p) * 8, 1, 0, seq, a.abort);
         if (p1 > p0)
             pdl_launch(ar_from16_zc_kernel, std::max(1, std::min(ar_zc_blocks(), cdiv(p1 - p0, kThreads))), kThreads, 0, s, (float4*) x, hsum, p1, p1, p1, p0);
     }

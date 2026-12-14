@@ -1,0 +1,875 @@
+diff --git a/src/ds4/ds4_kernels.cu b/src/ds4/ds4_kernels.cu
+index d0673e2..e932958 100644
+--- a/src/ds4/ds4_kernels.cu
++++ b/src/ds4/ds4_kernels.cu
+@@ -4019,26 +4019,33 @@ __global__ void __launch_bounds__(kThreads) xfer_put_kernel(const Xfer x, unsign
+     }
+ }
+ 
+-__device__ __forceinline__ void wait_at_least(const unsigned* flag, unsigned seq) {
++__device__ __forceinline__ bool wait_at_least(const unsigned* flag, unsigned seq, const unsigned* abort = nullptr) {
++    unsigned spins = 0;
+     while ((int) (*(volatile const unsigned*) flag - seq) < 0) {
++        if (abort != nullptr && (++spins & 1023u) == 0u && *(volatile const unsigned*) abort != 0u) return false;
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+         __nanosleep(100);
+ #endif
+     }
++    return true;
+ }
+ 
+-__global__ void __launch_bounds__(kThreads) xfer_get_kernel(const Xfer x, const unsigned* flag, unsigned seq) {
++__global__ void __launch_bounds__(kThreads) xfer_get_kernel(const Xfer x, const unsigned* flag, unsigned seq,
++                                                            const unsigned* abort) {
+     pdl_wait();
+-    if (threadIdx.x == 0) wait_at_least(flag, seq);
++    __shared__ int ok;
++    if (threadIdx.x == 0) ok = wait_at_least(flag, seq, abort) ? 1 : 0;
+     __syncthreads();
+     pdl_trigger();   // (after the wait, as wait_seq_kernel's)
++    if (!ok) return;
+     xfer_copy(x, true);
+ }
+ 
+-__global__ void wait_flags_kernel(const unsigned* flags, int n, int stride, unsigned seq) {
++__global__ void wait_flags_kernel(const unsigned* flags, int n, int stride, unsigned seq, const unsigned* abort) {
+     pdl_wait();
+     if (threadIdx.x != 0) return;
+-    for (int i = 0; i < n; ++i) wait_at_least(flags + (size_t) i * stride, seq);
++    for (int i = 0; i < n; ++i)
++        if (!wait_at_least(flags + (size_t) i * stride, seq, abort)) break;
+     __threadfence_system();
+     pdl_trigger();   // (after the wait, as wait_seq_kernel's)
+ }
+@@ -4063,8 +4070,10 @@ __global__ void set_flag_kernel(unsigned* flag, unsigned v) {
+ // PCIe whatever nm is, where every member reading every other row grows with nm
+ __global__ void __launch_bounds__(kThreads) ar_rs_kernel(float* x, int n4, float* rows, float* sums, size_t stride,
+                                                         unsigned* bflags, int nm, int mi, int slot, int slots,
+-                                                        unsigned seq) {
++                                                        unsigned seq, const unsigned* abort) {
+     pdl_wait();   // (no pdl_trigger: it waits for the other members mid-kernel - wait_seq_kernel's rule)
++    __shared__ int aborted;
++    if (threadIdx.x == 0) aborted = 0;
+     float4* x4 = (float4*) x;
+     const int per = (n4 + (int) gridDim.x - 1) / (int) gridDim.x;
+     const int lo = blockIdx.x * per, hi = min(n4, lo + per), cs = (hi - lo + nm - 1) / nm;
+@@ -4081,8 +4090,10 @@ __global__ void __launch_bounds__(kThreads) ar_rs_kernel(float* x, int n4, float
+     __threadfence_system();
+     __syncthreads();
+     if (threadIdx.x == 0) *(volatile unsigned*) rflag(mi) = seq;
+-    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(rflag(threadIdx.x), seq);
++    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi)
++        if (!wait_at_least(rflag(threadIdx.x), seq, abort)) atomicOr(&aborted, 1);
+     __syncthreads();
++    if (aborted) return;
+     const int c0 = min(hi, lo + mi * cs), c1 = min(hi, c0 + cs);
+     for (int q = c0 + threadIdx.x; q < c1; q += blockDim.x) {
+         float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+@@ -4102,8 +4113,10 @@ __global__ void __launch_bounds__(kThreads) ar_rs_kernel(float* x, int n4, float
+     __threadfence_system();
+     __syncthreads();
+     if (threadIdx.x == 0) *(volatile unsigned*) sflag(mi) = seq;
+-    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(sflag(threadIdx.x), seq);
++    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi)
++        if (!wait_at_least(sflag(threadIdx.x), seq, abort)) atomicOr(&aborted, 1);
+     __syncthreads();
++    if (aborted) return;
+     for (int q = lo + threadIdx.x; q < hi; q += blockDim.x)
+         if (q < c0 || q >= c1) x4[q] = ld_fresh(sum + q);
+ }
+@@ -4125,8 +4138,10 @@ __device__ __forceinline__ float4 sat4(float4 v) {   // (FP16's range: a partial
+ }
+ __global__ void __launch_bounds__(kThreads) ar_rs16_kernel(float* x, int n4, float* rows, float* sums, size_t stride,
+                                                           unsigned* bflags, int nm, int mi, int slot, int slots,
+-                                                          unsigned seq) {
++                                                          unsigned seq, const unsigned* abort) {
+     pdl_wait();   // (no pdl_trigger: it waits for the other members mid-kernel - wait_seq_kernel's rule)
++    __shared__ int aborted;
++    if (threadIdx.x == 0) aborted = 0;
+     float4* x4 = (float4*) x;
+     const int per = (n4 + (int) gridDim.x - 1) / (int) gridDim.x;
+     const int lo = blockIdx.x * per, hi = min(n4, lo + per), cs = (hi - lo + nm - 1) / nm;
+@@ -4143,8 +4158,10 @@ __global__ void __launch_bounds__(kThreads) ar_rs16_kernel(float* x, int n4, flo
+     __threadfence_system();
+     __syncthreads();
+     if (threadIdx.x == 0) *(volatile unsigned*) rflag(mi) = seq;
+-    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(rflag(threadIdx.x), seq);
++    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi)
++        if (!wait_at_least(rflag(threadIdx.x), seq, abort)) atomicOr(&aborted, 1);
+     __syncthreads();
++    if (aborted) return;
+     const int c0 = min(hi, lo + mi * cs), c1 = min(hi, c0 + cs);
+     for (int q = c0 + threadIdx.x; q < c1; q += blockDim.x) {
+         float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+@@ -4166,8 +4183,10 @@ __global__ void __launch_bounds__(kThreads) ar_rs16_kernel(float* x, int n4, flo
+     __threadfence_system();
+     __syncthreads();
+     if (threadIdx.x == 0) *(volatile unsigned*) sflag(mi) = seq;
+-    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(sflag(threadIdx.x), seq);
++    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi)
++        if (!wait_at_least(sflag(threadIdx.x), seq, abort)) atomicOr(&aborted, 1);
+     __syncthreads();
++    if (aborted) return;
+     for (int q = lo + threadIdx.x; q < hi; q += blockDim.x)
+         if (q < c0 || q >= c1) x4[q] = from_h4(ld_fresh(sum + q));
+ }
+@@ -4274,12 +4293,19 @@ __global__ void ar_from16_kernel(float4* x, const uint2* __restrict__ h, int n4,
+ // x[i] = the members' partials summed in member order (this member's from x, the others' from their host rows)
+ __global__ void __launch_bounds__(kThreads) ar_sum_kernel(float* x, int n4, const float* peers, size_t stride,
+                                                          const unsigned* flags, int nm, int mi, int slot, int slots,
+-                                                         unsigned seq) {
++                                                         unsigned seq, const unsigned* abort) {
+     pdl_wait();   // (no pdl_trigger: it waits for the other members mid-kernel - wait_seq_kernel's rule)
+-    if (threadIdx.x == 0)
++    __shared__ int ok;
++    if (threadIdx.x == 0) {
++        ok = 1;
+         for (int m = 0; m < nm; ++m)
+-            if (m != mi) wait_at_least(flags + ((size_t) m * slots + slot) * 32, seq);
++            if (m != mi && !wait_at_least(flags + ((size_t) m * slots + slot) * 32, seq, abort)) {
++                ok = 0;
++                break;
++            }
++    }
+     __syncthreads();
++    if (!ok) return;
+     for (int q = blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x) {
+         float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+         for (int m = 0; m < nm; ++m) {
+@@ -4320,7 +4346,13 @@ __global__ void __launch_bounds__(kThreads) ar_peer_kernel(float* x, int n4, Pee
+         const uint64_t begin = uint64_t(wall_clock64());
+         ready = 1;
+         unsigned observed;
++        unsigned spins = 0;
+         while (int((observed = *reinterpret_cast<const volatile unsigned*>(a.flags + fi)) - seq) < 0) {
++            if (a.abort != nullptr && (++spins & 1023u) == 0u && *(volatile const unsigned*) a.abort != 0u) {
++                atomicOr(a.error, 1u);
++                ready = 0;
++                break;
++            }
+             const uint64_t elapsed = uint64_t(wall_clock64()) - begin;
+             if (elapsed >= a.timeout_ticks) {
+                 if ((atomicOr(a.error, 1u) & 1u) == 0 && a.failure != nullptr) {
+@@ -4405,7 +4437,8 @@ __device__ __forceinline__ void hc_post4(const float4 v, int t, int e0, const Hc
+ template <bool F16, bool kPost = false>
+ __global__ void __launch_bounds__(kThreads) ar2_kernel(float* x, int n4, float* rows, size_t stride, unsigned* pflags,
+                                                       int mi, int slot, int slots, unsigned seq,
+-                                                      HcPost hp = HcPost()) {
++                                                      HcPost hp = HcPost(), const unsigned* abort = nullptr) {
++    __shared__ int ok;
+     float4* x4 = (float4*) x;
+     const int per = (n4 + (int) gridDim.x - 1) / (int) gridDim.x;
+     const int lo = min(n4, (int) blockIdx.x * per), hi = min(n4, lo + per);
+@@ -4426,8 +4459,10 @@ __global__ void __launch_bounds__(kThreads) ar2_kernel(float* x, int n4, float*
+             if (threadIdx.x == 0) *(volatile unsigned*) flag(mi) = base + (unsigned) k + 1u;
+         }
+         if (k > 0) {   // sum piece k - 1, once the other member flagged it
+-            if (threadIdx.x == 0) wait_at_least(flag(1 - mi), base + (unsigned) k);
++            if (k == np) __syncthreads();   // (k < np synced above; keep ok free of WAR before thread 0 rewrites it)
++            if (threadIdx.x == 0) ok = wait_at_least(flag(1 - mi), base + (unsigned) k, abort) ? 1 : 0;
+             __syncthreads();
++            if (!ok) return;
+             const int q1 = min(hi, lo + k * kAr2Piece);
+             for (int q = lo + (k - 1) * kAr2Piece + (int) threadIdx.x; q < q1; q += blockDim.x) {
+                 const float4 a = F16 ? from_h4(to_h4(sat4(x4[q]))) : x4[q];
+@@ -5939,15 +5974,15 @@ void win_submit(cudaStream_t s) {
+     (void) s;
+ #endif
+ }
+-void xfer_get(const Xfer& x, const unsigned* flag, unsigned seq, cudaStream_t s) {
++void xfer_get(const Xfer& x, const unsigned* flag, unsigned seq, cudaStream_t s, const unsigned* abort) {
+     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the hand-off's sequence)
+     const size_t total = xfer_units(x);
+     const int blocks = (int) std::max<size_t>(1, std::min<size_t>(64, (total + kThreads - 1) / kThreads));
+-    pdl_launch(xfer_get_kernel, blocks, kThreads, 0, s, x, flag, seq);
++    pdl_launch(xfer_get_kernel, blocks, kThreads, 0, s, x, flag, seq, abort);
+ }
+-void wait_flags(const unsigned* flags, int n, int stride, unsigned seq, cudaStream_t s) {
++void wait_flags(const unsigned* flags, int n, int stride, unsigned seq, cudaStream_t s, const unsigned* abort) {
+     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the flags' sequences)
+-    if (n > 0) pdl_launch(wait_flags_kernel, 1, 32, 0, s, flags, n, stride, seq);
++    if (n > 0) pdl_launch(wait_flags_kernel, 1, 32, 0, s, flags, n, stride, seq, abort);
+ }
+ void set_flag(unsigned* flag, unsigned v, cudaStream_t s) {
+     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the flag's value)
+@@ -5967,10 +6002,10 @@ bool allreduce_post(float* x, int n, const ArGroup& a, int mi, unsigned seq, uns
+         const int blocks = std::max(1, std::min(kAr2Blocks, cdiv(n4, kThreads)));
+         if (a.ar2 == 2)
+             raw_launch(ar2_kernel<true, true>, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot,
+-                       a.slots, seq, hp);
++                       a.slots, seq, hp, a.abort);
+         else
+             raw_launch(ar2_kernel<false, true>, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot,
+-                       a.slots, seq, hp);
++                       a.slots, seq, hp, a.abort);
+         return true;
+     }
+     allreduce(x, n, a, mi, seq, cnt, s);
+@@ -5984,10 +6019,10 @@ void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
+         const int blocks = std::max(1, std::min(kAr2Blocks, cdiv(n4, kThreads)));
+         if (a.ar2 == 2)
+             raw_launch(ar2_kernel<true>, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot,
+-                       a.slots, seq, HcPost());   // (the kernel's defaulted tail, spelled out: a function pointer
++                       a.slots, seq, HcPost(), a.abort);   // (the kernel's defaulted tail, spelled out: a function pointer
+         else   //  carries no defaults, and the hook needs the count the kernel itself takes)
+             raw_launch(ar2_kernel<false>, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi, slot,
+-                       a.slots, seq, HcPost());
++                       a.slots, seq, HcPost(), a.abort);
+         return;
+     }
+     if (a.nm > 2 && a.sums != nullptr && a.bflags != nullptr) {   // (the reduce-scatter: ar_rs_kernel)
+@@ -5998,9 +6033,9 @@ void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
+         const int n4 = n / 4;
+         const int blocks = std::max(1, std::min(kArBlocks, cdiv(n4, kThreads)));
+         if (f16)
+-            pdl_launch(ar_rs16_kernel, blocks, kThreads, 0, s, x, n4, a.data, a.sums, a.stride, a.bflags, a.nm, mi, slot, a.slots, seq);
++            pdl_launch(ar_rs16_kernel, blocks, kThreads, 0, s, x, n4, a.data, a.sums, a.stride, a.bflags, a.nm, mi, slot, a.slots, seq, a.abort);
+         else
+-            pdl_launch(ar_rs_kernel, blocks, kThreads, 0, s, x, n4, a.data, a.sums, a.stride, a.bflags, a.nm, mi, slot, a.slots, seq);
++            pdl_launch(ar_rs_kernel, blocks, kThreads, 0, s, x, n4, a.data, a.sums, a.stride, a.bflags, a.nm, mi, slot, a.slots, seq, a.abort);
+         return;
+     }
+     Xfer xp;
+@@ -6011,7 +6046,7 @@ void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
+     xfer_put(xp, a.flags + ((size_t) mi * a.slots + slot) * 32, seq, cnt, s);
+     const int n4 = n / 4;
+     const int blocks = std::max(1, std::min(64, cdiv(n4, kThreads)));
+-    pdl_launch(ar_sum_kernel, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.flags, a.nm, mi, slot, a.slots, seq);
++    pdl_launch(ar_sum_kernel, blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.flags, a.nm, mi, slot, a.slots, seq, a.abort);
+ }
+ 
+ #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
+@@ -6088,7 +6123,7 @@ static void allreduce_dma_f32(float* x, int n, const ArGroup& a, int mi, unsigne
+     for (int p = 0; p < kArPieces; ++p) {
+         int p0, p1, q0, q1;
+         piece(p, p0, p1, q0, q1);
+-        pdl_launch(wait_flags_kernel, 1, 32, 0, s, rfp(p), nm, fs, seq);
++        pdl_launch(wait_flags_kernel, 1, 32, 0, s, rfp(p), nm, fs, seq, a.abort);
+         if (q1 > q0)
+             pdl_launch(ar_sum_zc_kernel, std::max(1, std::min(ar_zc_blocks(), cdiv(q1 - q0, kThreads))), kThreads, 0, s, x4, (const float4*) hrow(0), a.slots * a.stride / 4, nm, mi, q0, q1);
+         cudaEventRecord(aux->ev[1 + p], s);
+@@ -6103,7 +6138,7 @@ static void allreduce_dma_f32(float* x, int n, const ArGroup& a, int mi, unsigne
+     for (int p = 0; p < kArPieces; ++p) {
+         int p0, p1, q0, q1;
+         piece(p, p0, p1, q0, q1);
+-        pdl_launch(wait_flags_kernel, 1, 32, 0, s, sfp(p), nm, fs, seq);
++        pdl_launch(wait_flags_kernel, 1, 32, 0, s, sfp(p), nm, fs, seq, a.abort);
+         if (p1 > p0)
+             pdl_launch(ar_from_zc_kernel, std::max(1, std::min(ar_zc_blocks(), cdiv(p1 - p0, kThreads))), kThreads, 0, s, x4, (const float4*) hsum, p1, q0, q1, p0);
+     }
+@@ -6164,7 +6199,7 @@ void allreduce_dma(float* x, int n, const ArGroup& a, int mi, unsigned seq, void
+         for (int p = 0; p < kArPieces; ++p) {
+             int p0, p1, q0, q1;
+             piece(p, p0, p1, q0, q1);
+-            pdl_launch(wait_flags_kernel, 1, 32, 0, s, rfp(p), nm, fs, seq);
++            pdl_launch(wait_flags_kernel, 1, 32, 0, s, rfp(p), nm, fs, seq, a.abort);
+             if (q1 > q0)
+                 pdl_launch(ar_sum16_zc_kernel, std::max(1, std::min(ar_zc_blocks(), cdiv(q1 - q0, kThreads))), kThreads, 0, s, (float4*) x, own, hrow(0), a.slots * a.stride / 2, nm, mi, q0, q1);
+             cudaEventRecord(aux->ev[1 + p], s);
+@@ -6179,7 +6214,7 @@ void allreduce_dma(float* x, int n, const ArGroup& a, int mi, unsigned seq, void
+         for (int p = 0; p < kArPieces; ++p) {
+             int p0, p1, q0, q1;
+             piece(p, p0, p1, q0, q1);
+-            pdl_launch(wait_flags_kernel, 1, 32, 0, s, sfp(p), nm, fs, seq);
++            pdl_launch(wait_flags_kernel, 1, 32, 0, s, sfp(p), nm, fs, seq, a.abort);
+             if (p1 > p0)
+                 pdl_launch(ar_from16_zc_kernel, std::max(1, std::min(ar_zc_blocks(), cdiv(p1 - p0, kThreads))), kThreads, 0, s, (float4*) x, hsum, p1, q0, q1, p0);
+         }
+@@ -6188,7 +6223,7 @@ void allreduce_dma(float* x, int n, const ArGroup& a, int mi, unsigned seq, void
+     if (c0 > 0) cudaMemcpyAsync(hrow(mi), own, (size_t) c0 * 8, cudaMemcpyDefault, s);   // (the others' slices)
+     if (c1 < n4) cudaMemcpyAsync(hrow(mi) + c1, own + c1, (size_t) (n4 - c1) * 8, cudaMemcpyDefault, s);
+     pdl_launch(set_flag_kernel, 1, 1, 0, s, rf + (size_t) mi * fs, seq);
+-    pdl_launch(wait_flags_kernel, 1, 32, 0, s, rf, nm, fs, seq);
++    pdl_launch(wait_flags_kernel, 1, 32, 0, s, rf, nm, fs, seq, a.abort);
+     if (nm <= std::min(8, zc_max)) {
+         const int nb = std::max(1, std::min(ar_zc_blocks(), cdiv(c1 - c0, kThreads)));
+         if (c1 > c0) {
+@@ -6196,7 +6231,7 @@ void allreduce_dma(float* x, int n, const ArGroup& a, int mi, unsigned seq, void
+             cudaMemcpyAsync(hsum + c0, own + c0, (size_t) (c1 - c0) * 8, cudaMemcpyDefault, s);
+         }
+         pdl_launch(set_flag_kernel, 1, 1, 0, s, sf + (size_t) mi * fs, seq);
+-        pdl_launch(wait_flags_kernel, 1, 32, 0, s, sf, nm, fs, seq);
++        pdl_launch(wait_flags_kernel, 1, 32, 0, s, sf, nm, fs, seq, a.abort);
+         pdl_launch(ar_from16_zc_kernel, std::min(blocks, ar_zc_blocks()), kThreads, 0, s, (float4*) x, hsum, n4, c0, c1, 0);
+         return;
+     }
+@@ -6208,7 +6243,7 @@ void allreduce_dma(float* x, int n, const ArGroup& a, int mi, unsigned seq, void
+         cudaMemcpyAsync(hsum + c0, own + c0, (size_t) (c1 - c0) * 8, cudaMemcpyDefault, s);
+     }
+     pdl_launch(set_flag_kernel, 1, 1, 0, s, sf + (size_t) mi * fs, seq);
+-    pdl_launch(wait_flags_kernel, 1, 32, 0, s, sf, nm, fs, seq);
++    pdl_launch(wait_flags_kernel, 1, 32, 0, s, sf, nm, fs, seq, a.abort);
+     if (c0 > 0) cudaMemcpyAsync(own, hsum, (size_t) c0 * 8, cudaMemcpyDefault, s);
+     if (c1 < n4) cudaMemcpyAsync(own + c1, hsum + c1, (size_t) (n4 - c1) * 8, cudaMemcpyDefault, s);
+     pdl_launch(ar_from16_kernel, blocks, kThreads, 0, s, (float4*) x, own, n4, c0, c1);
+@@ -6304,13 +6339,24 @@ struct HostReducer::Impl {
+                 const size_t h0 = (size_t) std::min(n4, p * P4) * 4, h1 = (size_t) std::min(n4, (p + 1) * P4) * 4;
+                 const unsigned* rf = a.bflags + ((size_t) slot * kArBlocks + p) * 8;
+                 const auto tw = std::chrono::steady_clock::now();
+-                for (int m = 0; m < nm; ++m) {   // (every member's piece out: its flag, after its copy)
++                bool aborted = false;
++                for (int m = 0; m < nm && !aborted; ++m) {   // (every member's piece out: its flag, after its copy)
+                     int spins = 0;
+                     while ((int) (*(volatile const unsigned*) (rf + (size_t) m * fs) - seq) < 0) {
++                        if (a.abort != nullptr && *(volatile const unsigned*) a.abort != 0u) {
++                            aborted = true;
++                            break;
++                        }
+                         if (++spins > 2000) std::this_thread::sleep_for(std::chrono::microseconds(20));
+                         else cpu_relax();
+                     }
+                 }
++                if (aborted) {
++                    std::atomic_thread_fence(std::memory_order_seq_cst);
++                    for (int q = p; q < NP; ++q)
++                        *(volatile unsigned*) (a.bflags + (((size_t) nm * a.slots + slot) * kArBlocks + q) * 8) = seq;
++                    break;
++                }
+                 std::atomic_thread_fence(std::memory_order_acquire);
+                 const auto ts = std::chrono::steady_clock::now();
+                 t_wait += std::chrono::duration<double, std::milli>(ts - tw).count();
+@@ -6436,7 +6482,7 @@ void allreduce_host(float* x, int n, const ArGroup& a, const HostReducer& hr, in
+             if (!ok) {   // (the driver refused the wait: this piece on, as the kernels read them)
+                 for (int q = p; q < NP; ++q) {
+                     const int q0 = std::min(n4, q * P4), q1 = std::min(n4, q0 + P4);
+-                    pdl_launch(wait_flags_kernel, 1, 32, 0, s, a.bflags + (((size_t) nm * a.slots + slot) * kArBlocks + q) * 8, 1, 0, seq);
++                    pdl_launch(wait_flags_kernel, 1, 32, 0, s, a.bflags + (((size_t) nm * a.slots + slot) * kArBlocks + q) * 8, 1, 0, seq, a.abort);
+                     if (q1 > q0)
+                         pdl_launch(ar_from16_zc_kernel, std::max(1, std::min(ar_zc_blocks(), cdiv(q1 - q0, kThreads))), kThreads, 0, s, (float4*) x, hsum, q1, q1, q1, q0);
+                 }
+@@ -6447,7 +6493,7 @@ void allreduce_host(float* x, int n, const ArGroup& a, const HostReducer& hr, in
+ #endif
+     for (int p = 0; p < NP; ++p) {
+         const int p0 = std::min(n4, p * P4), p1 = std::min(n4, p0 + P4);
+-        pdl_launch(wait_flags_kernel, 1, 32, 0, s, a.bflags + (((size_t) nm * a.slots + slot) * kArBlocks + p) * 8, 1, 0, seq);
++        pdl_launch(wait_flags_kernel, 1, 32, 0, s, a.bflags + (((size_t) nm * a.slots + slot) * kArBlocks + p) * 8, 1, 0, seq, a.abort);
+         if (p1 > p0)
+             pdl_launch(ar_from16_zc_kernel, std::max(1, std::min(ar_zc_blocks(), cdiv(p1 - p0, kThreads))), kThreads, 0, s, (float4*) x, hsum, p1, p1, p1, p0);
+     }
+diff --git a/src/ds4/ds4_kernels.cuh b/src/ds4/ds4_kernels.cuh
+index 62adf1a..ce3887e 100644
+--- a/src/ds4/ds4_kernels.cuh
++++ b/src/ds4/ds4_kernels.cuh
+@@ -566,10 +566,12 @@ void xfer_put(const Xfer& x, unsigned* flag, unsigned seq, unsigned* cnt, cudaSt
+ // Windows (WDDM, CUDA and HIP alike) holds launches back until the host waits or queries the stream: the work queued on
+ // `s` submitted now (cudaStreamQuery, which does not wait).  Elsewhere nothing.  DS4_WIN_SUBMIT=0: off (A/B tests)
+ void win_submit(cudaStream_t s);
+-void xfer_get(const Xfer& x, const unsigned* flag, unsigned seq, cudaStream_t s);
++void xfer_get(const Xfer& x, const unsigned* flag, unsigned seq, cudaStream_t s,
++              const unsigned* abort = nullptr);
+ /// Waits (one thread) until flags[i * stride] >= seq for i < n (a pipelined chunk's readers have taken a buffer);
+ /// set_flag: *flag = v after a system fence (a reader's acknowledgement).
+-void wait_flags(const unsigned* flags, int n, int stride, unsigned seq, cudaStream_t s);
++void wait_flags(const unsigned* flags, int n, int stride, unsigned seq, cudaStream_t s,
++                const unsigned* abort = nullptr);
+ void set_flag(unsigned* flag, unsigned v, cudaStream_t s);
+ /// A tensor-parallel group's all-reduce: host-mapped rows data[member][slot] (stride floats), flags[member][slot]
+ /// (32 apart).  x (n floats, n % 4 == 0: this member's partial) -> the sum of the nm members' partials in member order,
+@@ -587,6 +589,8 @@ struct ArGroup {
+     // (2: FP16 on the wire)
+     unsigned* pflags = nullptr;
+     int ar2 = 0;
++    // host-mapped abort flag (0: live, non-zero: a peer failed, end collective spin-waits cleanly)
++    const unsigned* abort = nullptr;
+ };
+ constexpr int kArBlocks = 64;
+ constexpr int kAr2Blocks = 64;
+@@ -640,6 +644,7 @@ struct PeerAr {
+     PeerArFailure* failure = nullptr; // optional first-timeout record; read only after stream synchronization
+     size_t stride = 0;
+     uint64_t timeout_ticks = 0; // HIP wall_clock64 ticks, calibrated with hipDeviceAttributeWallClockRate.
++    const unsigned* abort = nullptr; // optional host-mapped abort flag (non-zero: wake spin-wait)
+ };
+ bool allreduce_peer(float* x, int n, const PeerAr& a, int mi, unsigned seq, cudaStream_t s);
+ /// load the transports' kernels on the current device before any of them spins (CUDA lazy loading; HIP: no-op)
+diff --git a/src/ds4/ds4_model.cu b/src/ds4/ds4_model.cu
+index 88c97a7..b15dd58 100644
+--- a/src/ds4/ds4_model.cu
++++ b/src/ds4/ds4_model.cu
+@@ -1158,6 +1158,18 @@ struct Model::Impl {
+ #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
+     std::atomic<bool> peer_ar_failed{false}; // sticky across reset: reload after a transport failure
+ #endif
++    unsigned* col_abort = nullptr;           // host-mapped abort flag for multi-GPU collective spin-waits
++    std::atomic<bool> col_failed{false};     // sticky across reset: reload after a multi-GPU worker failure
++    static constexpr const char* kColFailed =
++        "a multi-GPU collective aborted after a device failure; model state invalid, reload required";
++    static constexpr const char* kPeerAborted = "aborted after another device failed";
++    void abort_collectives() {
++        col_failed.store(true, std::memory_order_release);
++        if (col_abort != nullptr) {
++            *(volatile unsigned*) col_abort = 1u;
++            std::atomic_thread_fence(std::memory_order_seq_cst);
++        }
++    }
+     // abliteration (ds4_ablate.hpp): the direction on the host, its scale, the start-up line describing it
+     std::vector<float> abl_dir;
+     float abl_scale = 0.0f;
+@@ -2307,7 +2319,7 @@ struct Model::Impl {
+     // allocation, a bad argument - is not one.  The helper is not asked: an error there already hands its picks to the
+     // CPU lane (helper_dead) and the layer devices go on
+     bool broken() {
+-        if (lend_broken || front_dead) return true;
++        if (lend_broken || front_dead || col_failed.load(std::memory_order_acquire)) return true;
+ #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
+         // A timed-out peer collective can leave valid GPU streams but invalid model state.
+         // Its error stays set for this process, so reset cannot make a later request safe.
+@@ -4961,10 +4973,12 @@ struct Model::Impl {
+             for (size_t di = 0; di < devs.size(); ++di)
+                 if ((sr.ckv[di] != nullptr || sr.ik[di] != nullptr) && devs[di].grp != sg) sr.readers.push_back((int) di);
+         }
++        if (!hmap(col_abort, 32, err)) return false;
+         for (Group& G : groups) {
+             G.ar.nm = (int) G.mem.size();
+             G.ar.slots = 4;
+             G.ar.stride = (size_t) kWin * g.dim;
++            G.ar.abort = col_abort;
+             if (G.ar.nm > 1 && (!gmap(G, G.ar.data, (size_t) G.ar.nm * G.ar.slots * G.ar.stride, err) ||
+                                 !gmap(G, G.ar.flags, (size_t) G.ar.nm * G.ar.slots * 32, err)))
+                 return false;
+@@ -5068,6 +5082,8 @@ struct Model::Impl {
+             }
+         }
+         if (!loop_placed(err)) return false;
++        // Pre-size before load_dense runs concurrently across device threads (loop_alloc writes lp_entry[di]).
++        if (lp_T > 1) lp_entry.assign(devs.size(), {});
+         // the dense weights, each device's layers by a thread of its own
+         {
+             std::vector<std::string> errs(devs.size());
+@@ -6123,7 +6139,14 @@ struct Model::Impl {
+                              d.id, c.A, c.w16_elems >> 19);
+             const size_t C = (size_t) chunk;
+             c.C = chunk;
+-            if (lp_T > 1 && L[(size_t) lp.core_first].dev == (int) di) {   // (pinned: the rows go out and back on d.st)
++            bool core_dev = false;
++            if (lp_T > 1) {
++                const int il_end = o.loop_cd_omega > 0 && lp.core_end < g.nl ? lp.core_end + 1 : lp.core_end;
++                for (int il = lp.core_first; il < il_end && !core_dev; ++il)
++                    for (int m = 0; m < L[(size_t) il].nm; ++m)
++                        core_dev = core_dev || member(L[(size_t) il], m).dev == (int) di;
++            }
++            if (core_dev) {   // (pinned: every device owning a core member keeps its own chunk anchor/pre/ref)
+                 const size_t HD = (size_t) g.hc * g.dim;
+                 if (!halloc(c.lp_anchor, C * HD, err) || !halloc(c.lp_pre, C * 8, err) ||
+                     (o.loop_cd_omega > 0 && !halloc(c.lp_ref, C * HD, err)))
+@@ -7379,6 +7402,10 @@ struct Model::Impl {
+         const size_t R = (size_t) c.ring_n, bmax = std::max<size_t>(1, R / 2);
+         int v_done = 0;
+         while (c.n_comp < le) {
++            if (eg_abort.load(std::memory_order_acquire)) {
++                err = kPeerAborted;
++                return false;
++            }
+             // a batch's bounds are fixed by the stream alone (bmax items, never across the ring's end), never by what
+             // has landed: the experts' outputs are summed batch after batch (the VRAM ones' shares between them), so
+             // the sums come out the same on every run whatever the reads' timing
+@@ -7731,7 +7758,6 @@ struct Model::Impl {
+         if (!dalloc(d, d.lp_anchor, (size_t) kLoopRows * HD, err) || !dalloc(d, d.lp_pre, W * 8, err) ||
+             !dalloc(d, d.lp_ref, W * HD, err) || !dalloc(d, d.lp_part, loop_part_floats(), err))
+             return false;
+-        if (lp_entry.size() < devs.size()) lp_entry.resize(devs.size());
+         std::vector<LoopEntry>& ent = lp_entry[(size_t) (&d - devs.data())];
+         ent.assign(lp.entry.size(), LoopEntry());
+         for (size_t q = 0; q < lp.entry.size(); ++q) {
+@@ -11209,9 +11235,14 @@ struct Model::Impl {
+                 }
+             }
+         for (size_t k = 0; k < c.lp.size(); ++k) {
+-            const Dev& d = devs[(size_t) lp_layer(k).dev];
+-            cudaSetDevice(d.id);
+-            cudaMemcpyAsync(lp_ring(k), c.lp[k].data(), c.lp[k].size(), cudaMemcpyHostToDevice, d.st);
++            Layer& l0 = L[(size_t) lp.core_first + k / (size_t) (lp_T - 1)];
++            const size_t p = k % (size_t) (lp_T - 1);
++            for (int m = 0; m < l0.nm; ++m) {   // (a group's members hold the same state: the lead's copy)
++                Layer& lm = member(l0, m);
++                const Dev& d = devs[(size_t) lm.dev];
++                cudaSetDevice(d.id);
++                cudaMemcpyAsync(lm.lp_win[p], c.lp[k].data(), c.lp[k].size(), cudaMemcpyHostToDevice, d.st);
++            }
+         }
+         for (Dev& d : devs) {
+             cudaSetDevice(d.id);
+@@ -11528,10 +11559,15 @@ struct Model::Impl {
+                 err = lp_layer(k).name + "pass ring of another size";
+                 return false;
+             }
+-            cudaSetDevice(devs[(size_t) lp_layer(k).dev].id);
+-            if (cudaMemcpy(lp_ring(k), data + off, (size_t) wb, cudaMemcpyHostToDevice) != cudaSuccess) {
+-                err = lp_layer(k).name + "pass ring: " + cudaGetErrorString(cudaGetLastError());
+-                return false;
++            Layer& l0 = L[(size_t) lp.core_first + k / (size_t) (lp_T - 1)];
++            const size_t p = k % (size_t) (lp_T - 1);
++            for (int m = 0; m < l0.nm; ++m) {
++                Layer& lm = member(l0, m);
++                cudaSetDevice(devs[(size_t) lm.dev].id);
++                if (cudaMemcpy(lm.lp_win[p], data + off, (size_t) wb, cudaMemcpyHostToDevice) != cudaSuccess) {
++                    err = l0.name + "pass ring: " + cudaGetErrorString(cudaGetLastError());
++                    return false;
++                }
+             }
+             off += (size_t) wb;
+         }
+@@ -19031,6 +19067,10 @@ struct Model::Impl {
+             return false;
+         }
+ #endif
++        if (col_failed.load(std::memory_order_acquire)) {
++            err = kColFailed;
++            return false;
++        }
+         out.clear();
+         conf.clear();
+         const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank;
+@@ -20212,6 +20252,7 @@ struct Model::Impl {
+             for (int m = 0; m < 2; ++m) {
+                 a[m].peer_recv = a[1-m].recv;
+                 a[m].peer_flags = a[1-m].flags;
++                a[m].abort = col_abort;
+             }
+             if (automatic) {
+                 ArGroup ar2_group = G.arb;
+@@ -20443,6 +20484,7 @@ struct Model::Impl {
+             for (int m = 0; m < 2; ++m) {
+                 a[m].peer_recv = a[1-m].recv;
+                 a[m].peer_flags = a[1-m].flags;
++                a[m].abort = col_abort;
+                 Dev& d = devs[(size_t) G.mem[m]];
+                 if (use_vmm) {
+ #if !defined(MAYA_USE_HIP)
+@@ -20753,7 +20795,8 @@ struct Model::Impl {
+                 if (mi == 0 && sr.remote) {   // the new rows for the other groups' readers (slot k % 2, once
+                     const int slot = wp.k % 2;  // they took the chunk before last's)
+                     if (wp.k >= 2)
+-                        for (int r : sr.readers) wait_flags(sr.x_ack + ((size_t) slot * devs.size() + r) * 32, 1, 32, wp.win - 2, s);
++                        for (int r : sr.readers)
++                            wait_flags(sr.x_ack + ((size_t) slot * devs.size() + r) * 32, 1, 32, wp.win - 2, s, col_abort);
+                     Xfer x;
+                     x.src[0] = fc.pdst;
+                     x.dst[0] = sr.stage(slot);
+@@ -20894,10 +20937,15 @@ struct Model::Impl {
+                                       std::atoi(std::getenv("DS4_FLOW_PUMP_WAIT")) != 0;
+         if (c.flow && pump_wait)
+             while (cudaStreamQuery(s) == cudaErrorNotReady) {
++                if (eg_abort.load(std::memory_order_acquire)) break;
+                 if (!flow_pump(c, err)) return false;
+                 std::this_thread::yield();
+             }
+         CK(cudaStreamSynchronize(s));
++        if (eg_abort.load(std::memory_order_acquire)) {
++            err = kPeerAborted;
++            return false;
++        }
+         std::vector<int> b(c.bounds_pin, c.bounds_pin + n_vs + 1);
+         // pv_n is this run's resident prefix: slots lent to buffers are streamed, not hits.
+         if (S.collect_prefill && !S.prefill.add_bounds(b.data(), (size_t) n_vs, (size_t) L0.pv_n)) {
+@@ -21589,7 +21637,7 @@ struct Model::Impl {
+                 x.dst[x.n] = sr.ik[(size_t) di] + (size_t) g_first * ik_rb();
+                 x.bytes[x.n++] = (size_t) ng * ik_rb();
+             }
+-            if (x.n > 0) xfer_get(x, sr.flag(sl), run.seq[(size_t) kk], s);
++            if (x.n > 0) xfer_get(x, sr.flag(sl), run.seq[(size_t) kk], s, col_abort);
+             set_flag(sr.x_ack + ((size_t) sl * devs.size() + di) * 32, run.seq[(size_t) kk], s);   // (taken, or none)
+         };
+         // DS4_SPLIT's n@g on this device: the layers that went back to its group read a source of the group between
+@@ -21675,6 +21723,10 @@ struct Model::Impl {
+             for (int v = 0; v < (int) vis.size(); ++v) {
+                 const int il = vis[(size_t) v];
+                 if (halt_now()) return halt_end(di, err);   // (one GPU: after the layer it is on)
++                if (eg_abort.load(std::memory_order_acquire)) {
++                    err = kPeerAborted;
++                    return false;
++                }
+                 if (away(il)) continue;   // (the pool: another PC's layer)
+                 Layer& L0 = L[(size_t) il];
+                 int mi = -1;
+@@ -21703,7 +21755,7 @@ struct Model::Impl {
+                         init_pre(c.pre, T, s);
+                     } else {
+                         Chunk& a = *chunks[(size_t) L[(size_t) vis[(size_t) v - 1]].dev];
+-                        xfer_get(chunk_xfer(a.hand[slot], c, T, false), a.hand_flag[slot], wp.win, s);
++                        xfer_get(chunk_xfer(a.hand[slot], c, T, false), a.hand_flag[slot], wp.win, s, col_abort);
+                         set_flag(a.hand_ack + ((size_t) slot * 8 + mi) * 32, wp.win, s);
+                     }
+                 }
+@@ -21742,7 +21794,7 @@ struct Model::Impl {
+                 if (last && mi == 0 && more && run.runs(k, v + 1)) {
+                     const int nnext = L[(size_t) vis[(size_t) v + 1]].nm;
+                     if (k >= 2 && run.runs(k - 2, v + 1))
+-                        wait_flags(c.hand_ack + (size_t) slot * 8 * 32, nnext, 32, wp.win - 2, s);
++                        wait_flags(c.hand_ack + (size_t) slot * 8 * 32, nnext, 32, wp.win - 2, s, col_abort);
+                     xfer_put(chunk_xfer(c.hand[slot], c, T, true), c.hand_flag[slot], wp.win, d.xcnt, s);
+                 }
+             }
+@@ -23266,6 +23318,10 @@ struct Model::Impl {
+             return false;
+         }
+ #endif
++        if (col_failed.load(std::memory_order_acquire)) {
++            err = kColFailed;
++            return false;
++        }
+         if (inner != nullptr && (whole != nullptr || inner->size() + 1 > (size_t) kSnapN)) {
+             err = "forward_chunks: restore points a run cannot keep";
+             return false;
+@@ -23552,14 +23608,13 @@ struct Model::Impl {
+                     errs[di] = e.empty() ? "a device's thread failed" : e;
+                     // (said now: the other devices may wait on this one's work for good - the hand-off, the sums - and
+                     //  the run's own report would never come)
+-                    if (e != kHalted)
++                    if (e != kHalted && e != kPeerAborted) {
+                         std::fprintf(stderr, "ds4: CUDA%d's part of a run of chunks failed: %s\n", devs[di].id,
+                                      errs[di].c_str());
+-                    // (a device's failure ends every wait; a Stop's early end does not - the devices still in a chunk
+-                    //  every device runs wait for its Engram rows, #539: one device's early end let another group's
+-                    //  member leave its chunk while its partner ran it)
+-                    if (e != kHalted) {
++                        // (a device's failure ends every wait - Engram and multi-GPU collectives alike - so peer workers
++                        //  drain and return instead of spinning forever; a Stop's early end does not, #539)
+                         eg_abort.store(true, std::memory_order_release);
++                        if (devs.size() > 1) abort_collectives();
+                         if (eg_pf != nullptr) eg_pf->wake();
+                     }
+                 }
+@@ -23631,19 +23686,31 @@ struct Model::Impl {
+                              "(rows handed over in %.0f ms%s)\n", n, run.T.size(), trc_lent - trc_t0, trc_go - trc_lent,
+                              trc_done - trc_go, now_ms() - trc_done, ptx.send_ms, ptx.shm ? ", shared memory" : "");
+         }
+-#if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
+-        if (!check_peer_ar(err)) return false;
+-        // A worker's early failure can leave peers with different submission sequences. Do not reuse the model.
++        // Prefer the root-cause device error over peer-abort or post-abort peer_ar checks.
++        std::string first_err;
+         for (const std::string& e : errs)
+-            if (!e.empty() && e != kHalted)
+-                for (const Group& G : groups)
+-                    if (G.peer_arb_on) peer_ar_failed.store(true, std::memory_order_relaxed);
+-#endif
+-        for (const std::string& e : errs)   // (a device's failure first: a Stop's early end is not one)
+-            if (!e.empty() && e != kHalted) {
+-                err = e;
+-                return false;
++            if (!e.empty() && e != kHalted && e != kPeerAborted) {
++                first_err = e;
++                break;
+             }
++        if (first_err.empty())
++            for (const std::string& e : errs)
++                if (!e.empty() && e != kHalted) {
++                    first_err = e;
++                    break;
++                }
++#if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
++        if (!first_err.empty()) {
++            // A worker's early failure can leave peers with different submission sequences. Do not reuse the model.
++            for (const Group& G : groups)
++                if (G.peer_arb_on) peer_ar_failed.store(true, std::memory_order_relaxed);
++        } else if (!check_peer_ar(err))
++            return false;
++#endif
++        if (!first_err.empty()) {
++            err = first_err;
++            return false;
++        }
+         const bool yielded = yielding.load(std::memory_order_acquire);
+         for (const std::string& e : errs)
+             if (e == kHalted && !yielded) {
+@@ -23935,7 +24002,7 @@ struct Model::Impl {
+         auto stage = [&](int m) { return G.lg_stage + ((size_t) slot * (nm - 1) + (m - 1)) * kWin * Vmax; };
+         auto flag = [&](int m) { return G.lg_flag + ((size_t) slot * (nm - 1) + (m - 1)) * 32; };
+         if (mi > 0) {
+-            if (seq > 2) wait_flags(G.lg_ack + (size_t) slot * 32, 1, 32, seq - 2, d.st);
++            if (seq > 2) wait_flags(G.lg_ack + (size_t) slot * 32, 1, 32, seq - 2, d.st, col_abort);
+             Xfer x;
+             x.n = 1;
+             x.src[0] = d.logits_part;
+@@ -23952,7 +24019,7 @@ struct Model::Impl {
+             x.src[0] = stage(m);
+             x.dst[0] = d.logits_part;
+             x.bytes[0] = (size_t) rows * mn * 4;
+-            xfer_get(x, flag(m), seq, d.st);
++            xfer_get(x, flag(m), seq, d.st, col_abort);
+             CK(cudaMemcpy2DAsync(d.logits + (size_t) m0, (size_t) V * 4, d.logits_part, (size_t) mn * 4,
+                                  (size_t) mn * 4, (size_t) rows, cudaMemcpyDeviceToDevice, d.st));
+         }
+@@ -23994,6 +24061,10 @@ struct Model::Impl {
+             return false;
+         }
+ #endif
++        if (col_failed.load(std::memory_order_acquire)) {
++            err = kColFailed;
++            return false;
++        }
+         if (lend_broken) {
+             err = kLendBroken;
+             return false;
+@@ -25090,9 +25161,17 @@ struct Model::Impl {
+         for (size_t di = 0; di < devs.size(); ++di)
+             workers[di]->submit([this, di, p0, T, &errs] {
+                 std::string e;
+-                if (!run_dev((int) di, p0, T, wplan, e)) errs[di] = e.empty() ? "a device's thread failed" : e;
++                if (!run_dev((int) di, p0, T, wplan, e)) {
++                    errs[di] = e.empty() ? "a device's thread failed" : e;
++                    if (e != kPeerAborted && devs.size() > 1) abort_collectives();
++                }
+             });
+         for (auto& w : workers) w->wait();
++        for (const std::string& e : errs)
++            if (!e.empty() && e != kPeerAborted) {
++                err = e;
++                return false;
++            }
+         for (const std::string& e : errs)
+             if (!e.empty()) {
+                 err = e;
+@@ -25127,6 +25206,10 @@ struct Model::Impl {
+         std::vector<char> got(srcs.size(), 0);
+         for (size_t v = 0; v < vis.size(); ++v) {
+             const int il = vis[v];
++            if (col_failed.load(std::memory_order_acquire)) {
++                err = kPeerAborted;
++                return false;
++            }
+             if (away(il)) continue;   // (the pool: another PC's layer)
+             Layer& L0 = L[(size_t) il];
+             int mi = -1;
+@@ -25151,7 +25234,7 @@ struct Model::Impl {
+                     init_pre(d.pre, T, s);
+                 } else {
+                     const Dev& a = devs[(size_t) L[(size_t) vis[v - 1]].dev];
+-                    xfer_get(hand_xfer(a.hand, d, T, false), a.hand_flag, wp.win, s);
++                    xfer_get(hand_xfer(a.hand, d, T, false), a.hand_flag, wp.win, s, col_abort);
+                 }
+             }
+             // the compressed KV / index keys another group's source layer wrote this window
+@@ -25178,7 +25261,7 @@ struct Model::Impl {
+                     x.dst[x.n] = sr.ik[(size_t) di] + (size_t) g_first * ik_rb();
+                     x.bytes[x.n++] = (size_t) ng * ik_rb();
+                 }
+-                if (x.n > 0) xfer_get(x, sr.x_flag, wp.win, s);
++                if (x.n > 0) xfer_get(x, sr.x_flag, wp.win, s, col_abort);
+             }
+             if (!loop_visit(d, v, T, err)) return false;
+             if (mi == 0 && !tap(d, il, T, err)) return false;
+@@ -25869,7 +25952,7 @@ struct Model::Impl {
+             x.bytes[x.n++] = (size_t) j * ik_rb();
+         }
+         if (x.n == 0) return true;
+-        xfer_get(x, sr.x_flag, wp.win, s);
++        xfer_get(x, sr.x_flag, wp.win, s, col_abort);
+         j = 0;
+         for (int t = 0; t < wp.nrow; ++t) {
+             const int64_t p = wp.rpos[t];
+@@ -25914,18 +25997,35 @@ struct Model::Impl {
+         const int il = vis[v], p = vis_pass[v];
+         cudaStream_t s = d.st;
+         const size_t nh = (size_t) T * g.hc * g.dim * 4, np = (size_t) T * 8 * 4;
++        const auto missing = [&](const char* what) {
++            err = "loop_visit: CUDA" + std::to_string(d.id) + " is missing " + what + " (layer " +
++                  std::to_string(il) + ", pass " + std::to_string(p) + ")";
++            return false;
++        };
+         if (il == lp.core_first && p == 0) {
++            if (d.lp_anchor == nullptr || d.lp_pre == nullptr) return missing("d.lp_anchor/d.lp_pre");
+             CK(cudaMemcpyAsync(d.lp_anchor, d.h, nh, cudaMemcpyDeviceToDevice, s));
+             CK(cudaMemcpyAsync(d.lp_pre, d.pre, np, cudaMemcpyDeviceToDevice, s));
+         } else if (il == lp.core_first) {
+-            if (p == lp_T - 1 && o.loop_cd_omega > 0) CK(cudaMemcpyAsync(d.lp_ref, d.h, nh, cudaMemcpyDeviceToDevice, s));
+-            const LoopEntry& e = lp_entry[(size_t) (&d - devs.data())][(size_t) std::min(p, lp.passes - 1) - 1];
++            if (d.lp_anchor == nullptr || d.lp_pre == nullptr) return missing("d.lp_anchor/d.lp_pre");
++            if (p == lp_T - 1 && o.loop_cd_omega > 0) {
++                if (d.lp_ref == nullptr) return missing("d.lp_ref");
++                CK(cudaMemcpyAsync(d.lp_ref, d.h, nh, cudaMemcpyDeviceToDevice, s));
++            }
++            const size_t di = (size_t) (&d - devs.data());
++            const size_t ei = (size_t) std::min(p, lp.passes - 1) - 1;
++            if (di >= lp_entry.size() || ei >= lp_entry[di].size()) return missing("lp_entry");
++            const LoopEntry& e = lp_entry[di][ei];
+             if (e.zero) CK(cudaMemcpyAsync(d.h, d.lp_anchor, nh, cudaMemcpyDeviceToDevice, s));
+-            else
++            else {
++                if (d.lp_part == nullptr) return missing("d.lp_part");
+                 loop_entry(d.lp_anchor, d.h, T * g.hc, g.hc, g.dim, e.gs, e.gm, e.a, e.b, lp.entry_rank, d.h, d.lp_part, s);
++            }
+             CK(cudaMemcpyAsync(d.pre, d.lp_pre, np, cudaMemcpyDeviceToDevice, s));
+-        } else if (il == lp.core_end && o.loop_cd_omega > 0)
++        } else if (il == lp.core_end && o.loop_cd_omega > 0) {
++            if (d.lp_ref == nullptr) return missing("d.lp_ref");
+             loop_cd(d.h, d.lp_ref, o.loop_cd_omega, T * g.hc, g.dim, d.h, s);
++        }
+         return true;
+     }
+     // (a looped core) loop_visit for a chunk's rows [r0, T): the anchor, its pre and LoopCD's reference kept in the
+@@ -25935,6 +26035,11 @@ struct Model::Impl {
+         const int il = vis[(size_t) v], p = vis_pass[(size_t) v];
+         cudaStream_t s = d.st;
+         const size_t HD = (size_t) g.hc * g.dim, n = (size_t) (T - r0), r = (size_t) r0;
++        const auto missing = [&](const char* what) {
++            err = "loop_chunk: CUDA" + std::to_string(d.id) + " is missing " + what + " (layer " +
++                  std::to_string(il) + ", pass " + std::to_string(p) + ")";
++            return false;
++        };
+         float* const h = c.h + r * HD;
+         float* const pre = c.pre + r * 8;
+         const auto down = [&](float* host, const float* dev, size_t bytes) {
+@@ -25944,26 +26049,38 @@ struct Model::Impl {
+             return cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, s);
+         };
+         if (il == lp.core_first && p == 0) {
++            if (c.lp_anchor == nullptr || c.lp_pre == nullptr) return missing("c.lp_anchor/c.lp_pre");
+             CK(down(c.lp_anchor + r * HD, h, n * HD * 4));
+             CK(down(c.lp_pre + r * 8, pre, n * 8 * 4));
+         } else if (il == lp.core_first) {
+-            if (p == lp_T - 1 && o.loop_cd_omega > 0) CK(down(c.lp_ref + r * HD, h, n * HD * 4));
+-            const LoopEntry& e = lp_entry[(size_t) (&d - devs.data())][(size_t) std::min(p, lp.passes - 1) - 1];
++            if (c.lp_anchor == nullptr || c.lp_pre == nullptr) return missing("c.lp_anchor/c.lp_pre");
++            if (p == lp_T - 1 && o.loop_cd_omega > 0) {
++                if (c.lp_ref == nullptr) return missing("c.lp_ref");
++                CK(down(c.lp_ref + r * HD, h, n * HD * 4));
++            }
++            const size_t di = (size_t) (&d - devs.data());
++            const size_t ei = (size_t) std::min(p, lp.passes - 1) - 1;
++            if (di >= lp_entry.size() || ei >= lp_entry[di].size()) return missing("lp_entry");
++            const LoopEntry& e = lp_entry[di][ei];
+             if (e.zero) CK(up(h, c.lp_anchor + r * HD, n * HD * 4));
+-            else
++            else {
++                if (d.lp_anchor == nullptr || d.lp_part == nullptr) return missing("d.lp_anchor/d.lp_part");
+                 for (size_t t0 = 0; t0 < n; t0 += kLoopRows) {
+                     const size_t m = std::min((size_t) kLoopRows, n - t0);
+                     CK(up(d.lp_anchor, c.lp_anchor + (r + t0) * HD, m * HD * 4));
+                     loop_entry(d.lp_anchor, h + t0 * HD, (int) m * g.hc, g.hc, g.dim, e.gs, e.gm, e.a, e.b,
+                                lp.entry_rank, h + t0 * HD, d.lp_part, s);
+                 }
++            }
+             CK(up(pre, c.lp_pre + r * 8, n * 8 * 4));
+-        } else if (il == lp.core_end && o.loop_cd_omega > 0)
++        } else if (il == lp.core_end && o.loop_cd_omega > 0) {
++            if (c.lp_ref == nullptr || d.lp_anchor == nullptr) return missing("c.lp_ref/d.lp_anchor");
+             for (size_t t0 = 0; t0 < n; t0 += kLoopRows) {
+                 const size_t m = std::min((size_t) kLoopRows, n - t0);
+                 CK(up(d.lp_anchor, c.lp_ref + (r + t0) * HD, m * HD * 4));
+                 loop_cd(h + t0 * HD, d.lp_anchor, o.loop_cd_omega, (int) m * g.hc, g.dim, h + t0 * HD, s);
+             }
++        }
+         return true;
+     }
+ 
+@@ -26690,6 +26807,7 @@ struct Model::Impl {
+ #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
+         if (peer_ar_failed.load(std::memory_order_relaxed)) return false;
+ #endif
++        if (col_failed.load(std::memory_order_acquire)) return false;
+         // layers with experts on the CPU lane: all on one GPU, whose stream then publishes both groups' requests in
+         // the order the service thread answers them (one GPU's requests waiting behind the other's would stall it)
+         int lane_dev = -1, lane_n = 0;
+@@ -26973,6 +27091,10 @@ struct Model::Impl {
+             return false;
+         }
+ #endif
++        if (col_failed.load(std::memory_order_acquire)) {
++            err = kColFailed;
++            return false;
++        }
+         if (sqs.empty()) {
+             err = "one conversation (no --parallel)";
+             return false;
